@@ -469,6 +469,97 @@ static int cmd_scan_policies(const char *root, const char *rules_path) {
     return 0;
 }
 
+
+/* ---- verifytar: extract each entry into scratch_dir and byte-compare with original /data file ---- */
+static uint64_t vt_cmp_bytes = 0;
+
+static int cmp_file_pair(const char *a, const char *b) {
+    int fa = open(a, O_RDONLY | O_CLOEXEC);
+    if (fa < 0) { printf("VT_OPEN_A_FAIL %s %s\n", a, strerror(errno)); return -1; }
+    int fb = open(b, O_RDONLY | O_CLOEXEC);
+    if (fb < 0) { printf("VT_OPEN_B_FAIL %s %s\n", b, strerror(errno)); close(fa); return -1; }
+    size_t BS = 4 * 1024 * 1024;
+    unsigned char *ba = malloc(BS), *bb = malloc(BS);
+    int res = 0;
+    while (1) {
+        ssize_t na = 0;
+        while ((size_t)na < BS) {
+            ssize_t k = read(fa, ba + na, BS - (size_t)na);
+            if (k < 0 && errno == EINTR) continue;
+            if (k < 0) { res = -1; break; }
+            if (k == 0) break;
+            na += k;
+        }
+        if (res != 0) break;
+        ssize_t gotb = 0;
+        while ((size_t)gotb < (size_t)na) {
+            ssize_t k = read(fb, bb + gotb, (size_t)na - (size_t)gotb);
+            if (k < 0 && errno == EINTR) continue;
+            if (k <= 0) break;
+            gotb += k;
+        }
+        if (gotb != na || memcmp(ba, bb, (size_t)na) != 0) { res = -1; break; }
+        if (na == 0) break;
+        vt_cmp_bytes += (uint64_t)na;
+    }
+    close(fa); close(fb);
+    free(ba); free(bb);
+    return res;
+}
+
+static int cmd_verifytar(const char *tar_in, const char *scratch_dir) {
+    TAR *t = NULL;
+    if (tar_open(&t, tar_in, NULL, O_RDONLY | O_CLOEXEC, 0600, OPT_FLAGS) != 0) {
+        fprintf(stderr, "verifytar open failed\n"); return 2;
+    }
+    int devnull = open("/dev/null", O_WRONLY | O_CLOEXEC);
+    if (devnull < 0) devnull = 1;
+    double t0 = now_s();
+    uint64_t n = 0, files = 0, mismatches = 0, extract_errs = 0, skipped = 0;
+    int hr = th_read(t);
+    int aborted = 0;
+    while (hr == 0) {
+        const char *fn = th_get_pathname(t);
+        char typeflag = TAR_TYPEFLAG(t);
+        if (unsafe_name(fn)) {
+            skipped++;
+            if (typeflag == '0' || typeflag == 0) tar_skip_regfile(t);
+            hr = th_read(t); continue;
+        }
+        char spath[8192], origp[8192];
+        snprintf(spath, sizeof(spath), "%s/%s", scratch_dir, fn);
+        snprintf(origp, sizeof(origp), "/%s", fn);
+        int r = tar_extract_file(t, spath, (char *)scratch_dir, &devnull);
+        if (r != 0 && typeflag != '5' && typeflag != '1') {
+            extract_errs++;
+            if (extract_errs <= 50) printf("VT_EXTRACT_ERR %s tf=%c r=%d err=%s\n", fn, typeflag, r, strerror(errno));
+        }
+        if (typeflag == '0' || typeflag == 0) {
+            files++;
+            if (cmp_file_pair(spath, origp) != 0) {
+                mismatches++;
+                if (mismatches <= 50) printf("VT_MISMATCH %s\n", origp);
+            }
+            unlink(spath);
+        }
+        n++;
+        if (n % 10000 == 0) {
+            printf("VT_PROG entries=%llu files=%llu cmp_GiB=%.2f mismatches=%llu ext_errs=%llu sec=%.0f\n",
+                   (unsigned long long)n, (unsigned long long)files, vt_cmp_bytes/1073741824.0,
+                   (unsigned long long)mismatches, (unsigned long long)extract_errs, now_s()-t0);
+        }
+        hr = th_read(t);
+    }
+    if (devnull != 1) close(devnull);
+    tar_close(t);
+    int ok = !aborted && hr == 1 && mismatches == 0 && extract_errs == 0;
+    printf("VERIFYTAR_%s entries=%llu files=%llu cmp_bytes=%llu mismatches=%llu ext_errs=%llu skip=%llu th_end=%d sec=%.1f\n",
+           ok ? "DONE" : "FAIL", (unsigned long long)n, (unsigned long long)files,
+           (unsigned long long)vt_cmp_bytes, (unsigned long long)mismatches,
+           (unsigned long long)extract_errs, (unsigned long long)skipped, hr, now_s()-t0);
+    return ok ? 0 : 1;
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
     setvbuf(stderr, NULL, _IONBF, 0);
@@ -477,6 +568,7 @@ int main(int argc, char **argv) {
         return 2;
     }
     if (strcmp(argv[1], "policy") == 0 && argc >= 3) { print_pol(argv[2]); return 0; }
+    if (strcmp(argv[1], "verifytar") == 0 && argc >= 4) return cmd_verifytar(argv[2], argv[3]);
     if (strcmp(argv[1], "init-keys") == 0) return cmd_init_keys();
     if (strcmp(argv[1], "backup") == 0 && argc >= 6) return cmd_backup(argv[2], argv[3], argv[4], argv[5]);
     if (strcmp(argv[1], "restore") == 0 && argc >= 3) return cmd_restore(argv[2]);
