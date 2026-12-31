@@ -151,14 +151,31 @@ static int get_policy24_fd(int fd, unsigned char pol24[24]) {
 static int cmd_policy_get(const char *path) {
     int fd = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (fd < 0) { perror("open"); return 2; }
-    unsigned char pol[24];
-    int r = get_policy24_fd(fd, pol);
+    struct my_fscrypt_ex_arg arg;
+    memset(&arg, 0, sizeof(arg));
+    arg.policy_size = sizeof(arg);
+    int rc1 = ioctl(fd, MY_FS_IOC_GET_POLICY_EX, &arg);
+    int e1 = errno;
+    unsigned char buf[64]; memset(buf, 0, sizeof(buf));
+    int rc2 = ioctl(fd, FS_IOC_GET_ENCRYPTION_POLICY, buf);
+    int e2 = errno;
     close(fd);
-    if (r < 0) { fprintf(stderr, "get_policy error %d (%s)\n", r, strerror(-r)); return 3; }
-    if (r == 0) { printf("NO_POLICY\n"); return 0; }
-    char hex[49]; hex_encode(pol, 24, hex);
-    char keyid[33]; hex_encode(pol+8, pol[0]==2?16:8, keyid);
-    printf("v=%u hex=%s keyid=%s\n", pol[0], hex, keyid);
+    printf("EX sz=%zu num=0x%lx rc=%d errno=%d(%s) pol0=%02x | V1 num=0x%lx sz=%zu rc=%d errno=%d(%s) b0=%02x\n",
+        sizeof(arg), (unsigned long)MY_FS_IOC_GET_POLICY_EX, rc1, e1, strerror(e1), arg.policy[0],
+        (unsigned long)FS_IOC_GET_ENCRYPTION_POLICY, sizeof(struct fscrypt_policy), rc2, e2, strerror(e2), buf[0]);
+    unsigned char pol[24];
+    if (rc1 == 0 && arg.policy[0] != 0) {
+        memcpy(pol, arg.policy, 24);
+        char hex[49]; hex_encode(pol, 24, hex);
+        char keyid[33]; hex_encode(pol+8, 16, keyid);
+        printf("v=%u hex=%s keyid=%s\n", pol[0], hex, keyid);
+        return 0;
+    }
+    if (rc2 == 0 && buf[0] != 0) {
+        char hex[49]; hex_encode(buf, 24, hex);
+        printf("v1 hex=%s\n", hex);
+        return 0;
+    }
     return 0;
 }
 
