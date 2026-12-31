@@ -47,9 +47,33 @@ static void remount_data(int ro) {
     }
 }
 
+static void refresh_keystore_db(void) {
+    system("setprop ctl.stop keystore2");
+    sleep(2);
+    unlink("/tmp/misc/keystore/persistent.sqlite");
+    unlink("/tmp/misc/keystore/persistent.sqlite-wal");
+    unlink("/tmp/misc/keystore/persistent.sqlite-shm");
+    unlink("/tmp/misc/keystore/persistent.sqlite-journal");
+    mkdir("/tmp/misc", 0755);
+    mkdir("/tmp/misc/keystore", 0777);
+    FILE *in = fopen("/data/misc/keystore/persistent.sqlite", "rb");
+    FILE *out = fopen("/tmp/misc/keystore/persistent.sqlite", "wb");
+    if (in && out) {
+        unsigned char buf[65536]; size_t n;
+        while ((n = fread(buf, 1, sizeof(buf), in)) > 0) fwrite(buf, 1, n, out);
+        fflush(out);
+    }
+    if (in) fclose(in);
+    if (out) { fclose(out); chmod("/tmp/misc/keystore/persistent.sqlite", 0600); }
+    system("chown keystore:keystore /tmp/misc/keystore/persistent.sqlite 2>/dev/null");
+    system("setprop ctl.start keystore2");
+    sleep(5);
+}
+
 static int ensure_keys_loaded(const char* pw, int ro_after) {
     remount_data(0);
     int r_de = Decrypt_DE();
+    refresh_keystore_db();
     sstring s_pw; s_pw.cap_flag = 65ULL; s_pw.size = strlen(pw); s_pw.ptr = (char*)pw;
     uint8_t r_ce = call_Decrypt_User(0, &s_pw);
     printf("ENSURE_KEYS Decrypt_DE=%d Decrypt_User=%u\n", r_de, (unsigned)r_ce);
@@ -783,6 +807,7 @@ int main(int argc, char **argv) {
     if (strcmp(argv[1], "backup") == 0 && argc >= 6) return cmd_backup(argv[2], argv[3], argv[4], argv[5]);
     if (strcmp(argv[1], "restore") == 0 && argc >= 3) return cmd_restore(argv[2]);
     if (strcmp(argv[1], "restore-clean") == 0 && argc >= 3) return cmd_restore_clean(argv[2]);
+    if (strcmp(argv[1], "keys-test") == 0) return ensure_keys_loaded("!", 1) == 0 ? 0 : 1;
     if (strcmp(argv[1], "bootstrap") == 0 && argc >= 3) return cmd_bootstrap(argv[2]);
     if (strcmp(argv[1], "fix-policies") == 0 && argc >= 4) return cmd_fix_policies(argv[2], argv[3]);
     if (strcmp(argv[1], "readall") == 0 && argc >= 4) return cmd_readall(argv[2], argv[3]);
