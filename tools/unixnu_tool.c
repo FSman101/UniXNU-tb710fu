@@ -17,6 +17,8 @@
 #include <linux/fs.h>
 #include <linux/fscrypt.h>
 #include <linux/dm-ioctl.h>
+#define MY_FS_IOC_SET_POLICY    0x800c6613UL
+#define MY_FS_IOC_GET_POLICY_EX 0xC0096616UL
 
 
 /* ---------- Minimal SHA-256 ---------- */
@@ -535,7 +537,7 @@ static int cmd_verify_tree(const char *s, const char *d) {
 
 /* ---------- Device Mapper ioctls ---------- */
 static int dm_ioctl_simple(unsigned long cmd, struct dm_ioctl *io) {
-    int fd = open("/dev/mapper/control", O_RDWR | O_CLOEXEC);
+    int fd = open("/dev/device-mapper", O_RDWR | O_CLOEXEC);
     if (fd < 0) { perror("open /dev/mapper/control"); return -errno; }
     int r = ioctl(fd, cmd, io);
     int e = errno;
@@ -585,7 +587,7 @@ static int cmd_dm_create_linear(const char *name, const char *major_minor, unsig
     ts->next = (sizeof(struct dm_target_spec) + strlen((char *)ts + sizeof(struct dm_target_spec)) + 1 + 7) & ~7ULL;
 
     /* Open control fd to call version + create + load + resume on same fd */
-    int fd = open("/dev/mapper/control", O_RDWR | O_CLOEXEC);
+    int fd = open("/dev/device-mapper", O_RDWR | O_CLOEXEC);
     if (fd < 0) { perror("open control"); free(buf); return 2; }
     struct dm_ioctl vio; memset(&vio, 0, sizeof(vio));
     vio.version[0] = 4; vio.version[1] = 0; vio.version[2] = 0;
@@ -651,7 +653,7 @@ static int cmd_dm_create_defaultkey(const char *name, const char *target_params,
     char *buf = calloc(1, buf_sz);
     struct dm_ioctl *io = (struct dm_ioctl *)buf;
 
-    int fd = open("/dev/mapper/control", O_RDWR | O_CLOEXEC);
+    int fd = open("/dev/device-mapper", O_RDWR | O_CLOEXEC);
     if (fd < 0) { perror("open control"); free(buf); return 2; }
     struct dm_ioctl vio; memset(&vio, 0, sizeof(vio));
     if (ioctl(fd, DM_VERSION, &vio) != 0) { perror("DM_VERSION"); close(fd); free(buf); return 2; }
