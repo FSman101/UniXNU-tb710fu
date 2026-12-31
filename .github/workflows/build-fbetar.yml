@@ -35,11 +35,9 @@ jobs:
           fi
           echo "Using clang: $CLANG"
           "$CLANG" --version
-          CLANGXX="${CLANG%clang}clang++"
-          echo "Using clang++: $CLANGXX"
           mkdir -p out_fbetar
           "$CLANG" -O2 -Wall -o out_fbetar/fbe_tar tools/fbe_tar.c -Lprebuilt -Wl,--no-as-needed -ltar -Wl,--allow-shlib-undefined
-          "$CLANGXX" -std=c++17 -O2 -Wall -static-libstdc++ -Wl,-rpath,/system/lib64 -o out_fbetar/meta_mount tools/meta_mount.cpp -Lprebuilt -Wl,--no-as-needed -ltar -Wl,--allow-shlib-undefined
+          "$CLANG" -O2 -Wall -Wl,-rpath,/system/lib64 -o out_fbetar/meta_mount tools/meta_mount.c -Lprebuilt -Wl,--no-as-needed -ltar -Wl,--allow-shlib-undefined
           readelf -l out_fbetar/fbe_tar | grep INTERP -A 1
           readelf -d out_fbetar/fbe_tar | grep -E 'NEEDED|RUNPATH'
           readelf -d out_fbetar/meta_mount | grep -E 'NEEDED|RUNPATH'
