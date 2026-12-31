@@ -603,7 +603,6 @@ static int do_dm_create(const char *name, const char *type, unsigned long long s
     if (ioctl(fd, DM_VERSION, &vio) == 0) { ver[0]=vio.version[0]; ver[1]=vio.version[1]; ver[2]=vio.version[2]; }
 
     fill_target(io, name, buf, buf_sz, type, start512, len512, params, ver);
-    io->sector_start = 0;
     if (ioctl(fd, DM_DEV_CREATE, io) != 0) { perror("DM_DEV_CREATE"); close(fd); free(buf); return 2; }
 
     fill_target(io, name, buf, buf_sz, type, start512, len512, params, ver);
