@@ -680,6 +680,7 @@ static int cmd_verifytar(const char *tar_in, const char *scratch_dir) {
 
 /* ---- bootstrap: extract only user_keys, keystore dir, and spblob dirs without requiring key maps ---- */
 static int bootstrap_match(const char *fn) {
+    if (strcmp(fn, "data/misc") == 0 || strcmp(fn, "data/system_de") == 0 || strcmp(fn, "data/system_de/0") == 0) return 1;
     if (strcmp(fn, "data/misc/vold") == 0 || strncmp(fn, "data/misc/vold/", 15) == 0) return 1;
     if (strcmp(fn, "data/misc/keystore") == 0 || strncmp(fn, "data/misc/keystore/", 18) == 0) return 1;
     if (strncmp(fn, "data/system_de/", 15) == 0 && strstr(fn, "/spblob") != NULL) return 1;
@@ -687,8 +688,6 @@ static int bootstrap_match(const char *fn) {
 }
 
 static int cmd_bootstrap(const char *tar_in) {
-    /* Raw, policy-free extraction of bootstrap key dirs/files. Never calls tar_extract_file,
-     * so libtar policy tables / xattrs cannot interfere. Exact 512-byte alignment maintained. */
     TAR *t = NULL;
     if (tar_open(&t, tar_in, NULL, O_RDONLY | O_CLOEXEC, 0600, OPT_FLAGS) != 0) {
         fprintf(stderr, "bootstrap tar_open failed\n"); return 2;
@@ -699,59 +698,63 @@ static int cmd_bootstrap(const char *tar_in) {
     while (hr == 0) {
         const char *fn = th_get_pathname(t);
         char typeflag = TAR_TYPEFLAG(t);
-        const char *th = (const char *)t + 32; /* TAR.th_buf verified offset */
-        if (typeflag == '0' || typeflag == 0 || typeflag == '5') {
-            /* parse octal size at offset 124 (handle base-256 leading high bit too) */
+        const char *th = (const char *)t + 32;
+        if (typeflag == '0' || typeflag == 0) {
             const unsigned char *sb = (const unsigned char *)th + 124;
             uint64_t fsize = 0;
             if (sb[0] & 0x80) { for (int k=1;k<12;k++) fsize=(fsize<<8)|sb[k]; }
             else { for (int k=0;k<12;k++) { if (sb[k]>='0'&&sb[k]<='7') fsize=(fsize<<3)+(sb[k]-'0'); } }
-            if (!unsafe_name(fn) && bootstrap_match(fn)) {
-                char dst[8192];
-                snprintf(dst, sizeof(dst), "/%s", fn);
-                int tr = 0;
-                if (typeflag == '5') {
-                    if (mkdir(dst, 0700) != 0 && errno != EEXIST) tr = -1;
-                } else {
-                    int fdout = open(dst, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
-                    if (fdout < 0) tr = -2;
-                    else {
-                        uint64_t left = fsize;
-                        unsigned char buf[131072];
-                        while (left > 0) {
-                            size_t want = left > sizeof(buf) ? sizeof(buf) : (size_t)left;
-                            ssize_t got = read(tfd, buf, want);
-                            if (got < 0 && errno == EINTR) continue;
-                            if (got <= 0) { tr = -3; break; }
-                            ssize_t off = 0;
-                            while (off < got) { ssize_t w = write(fdout, buf + off, (size_t)(got - off)); if (w <= 0) { if (w < 0 && errno==EINTR) continue; tr = -4; break; } off += w; }
-                            if (tr != 0) break;
-                            left -= (uint64_t)got;
-                        }
-                        close(fdout);
-                    }
-                    uint64_t padded = (fsize + 511ULL) & ~511ULL;
-                    if (padded > fsize) lseek(tfd, (off_t)(padded - fsize), SEEK_CUR);
-                }
-                if (tr != 0) { errs++; printf("BOOTSTRAP_RAW_ERR %s tr=%d\n", dst, tr); }
-                extracted++;
-            } else {
-                if (typeflag == '0' || typeflag == 0) {
-                    uint64_t padded = (fsize + 511ULL) & ~511ULL;
-                    if (padded > 0 && lseek(tfd, (off_t)padded, SEEK_CUR) < 0) {
-                        if (fsize > 0) tar_skip_regfile(t);
-                    }
+            uint64_t padded = (fsize + 511ULL) & ~511ULL;
+            int match = (!unsafe_name(fn) && bootstrap_match(fn));
+            int fdout = -1;
+            if (match) {
+                char dst[8192]; snprintf(dst, sizeof(dst), "/%s", fn);
+                fdout = open(dst, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
+                if (fdout < 0) { errs++; printf("BOOTSTRAP_OPEN_ERR %s errno=%d\n", dst, errno); }
+            }
+            /* Always consume exactly padded bytes from tar stream, regardless of open/write errors. */
+            uint64_t rem_stream = padded, file_left = fsize;
+            int io_err = 0;
+            unsigned char buf[131072];
+            while (rem_stream > 0) {
+                size_t want = rem_stream > sizeof(buf) ? sizeof(buf) : (size_t)rem_stream;
+                ssize_t got = read(tfd, buf, want);
+                if (got < 0 && errno == EINTR) continue;
+                if (got <= 0) { io_err = 1; break; }
+                rem_stream -= (uint64_t)got;
+                if (fdout >= 0 && file_left > 0) {
+                    size_t wn = file_left < (uint64_t)got ? (size_t)file_left : (size_t)got;
+                    size_t off = 0;
+                    while (off < wn) { ssize_t w = write(fdout, buf + off, wn - off); if (w < 0 && errno==EINTR) continue; if (w <= 0) { io_err = 1; break; } off += (size_t)w; }
+                    file_left -= wn;
                 }
             }
-        } else if (typeflag != '5') {
-            /* non-regular metadata entry: use libtar skip or th_read next (size 0 normally) */
-            tar_skip_regfile(t);
+            if (fdout >= 0) close(fdout);
+            if (match) {
+                if (io_err || rem_stream != 0) { errs++; printf("BOOTSTRAP_IO_ERR %s rem=%llu\n", fn, (unsigned long long)rem_stream); }
+                extracted++;
+            } else if (io_err) { errs++; printf("BOOTSTRAP_SKIP_IO_ERR %s\n", fn); }
+        } else if (typeflag == '5') {
+            if (!unsafe_name(fn) && bootstrap_match(fn)) {
+                char dst[8192]; snprintf(dst, sizeof(dst), "/%s", fn);
+                /* strip trailing slash if any for clean mkdir path */
+                size_t L = strlen(dst); while (L > 1 && dst[L-1] == '/') dst[--L] = 0;
+                if (mkdir(dst, 0700) != 0 && errno != EEXIST) { errs++; printf("BOOTSTRAP_MKDIR_ERR %s errno=%d\n", dst, errno); }
+                extracted++;
+            }
+        } else if (typeflag != '1') {
+            /* PAX/LongLink/etc: th_read normally handles; for safety skip any declared body */
+            const unsigned char *sb = (const unsigned char *)th + 124;
+            uint64_t fsize = 0;
+            for (int k=0;k<12;k++) if (sb[k]>='0'&&sb[k]<='7') fsize=(fsize<<3)+(sb[k]-'0');
+            uint64_t padded = (fsize + 511ULL) & ~511ULL;
+            if (padded > 0) lseek(tfd, (off_t)padded, SEEK_CUR);
         }
         n++;
         hr = th_read(t);
     }
     tar_close(t);
-    int ok = (errs == 0 && extracted > 5 && (hr == 1));
+    int ok = (errs == 0 && extracted >= 20 && (hr == 1));
     printf("BOOTSTRAP_%s scanned=%llu extracted=%llu errs=%llu th_end=%d\n", ok ? "DONE" : "FAIL",
            (unsigned long long)n, (unsigned long long)extracted, (unsigned long long)errs, hr);
     return ok ? 0 : 1;
