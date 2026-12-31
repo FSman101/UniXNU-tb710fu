@@ -18,11 +18,6 @@
 #include <linux/fscrypt.h>
 #include <linux/dm-ioctl.h>
 
-struct my_fscrypt_ex_arg {
-    uint64_t policy_size;
-    unsigned char policy[24];
-};
-#define MY_FS_IOC_GET_POLICY_EX _IOWR('f', 30, struct my_fscrypt_ex_arg)
 
 /* ---------- Minimal SHA-256 ---------- */
 typedef struct {
@@ -126,56 +121,33 @@ static int hex_decode(const char *s, unsigned char *out, int n) {
 /* ---------- FBE policy helpers ---------- */
 static int get_policy24_fd(int fd, unsigned char pol24[24]) {
     memset(pol24, 0, 24);
-    struct my_fscrypt_ex_arg arg;
+    struct {
+        uint64_t policy_size;
+        unsigned char policy[24];
+    } arg;
     memset(&arg, 0, sizeof(arg));
-    arg.policy_size = sizeof(arg);
+    arg.policy_size = 24;
     if (ioctl(fd, MY_FS_IOC_GET_POLICY_EX, &arg) == 0) {
-        unsigned char *pstart = arg.policy;
-        if (pstart[0] == 0) return 0;
-        memcpy(pol24, pstart, 24);
+        if (arg.policy[0] == 0) return 0;
+        memcpy(pol24, arg.policy, 24);
         return 1;
     }
-    if (errno == ENOTTY || errno == EINVAL || errno == EOPNOTSUPP || errno == ENOSYS) {
-        unsigned char buf[24];
-        memset(buf, 0, 24);
-        if (ioctl(fd, FS_IOC_GET_ENCRYPTION_POLICY, buf) == 0) {
-            if (buf[0] == 0) return 0;
-            memcpy(pol24, buf, 24);
-            return 1;
-        }
-        return 0;
-    }
-    return -errno;
+    int e = errno;
+    if (e == ENODATA || e == EINVAL || e == ENOTTY || e == EOPNOTSUPP) return 0;
+    return -e;
 }
 
 static int cmd_policy_get(const char *path) {
     int fd = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (fd < 0) { perror("open"); return 2; }
-    struct my_fscrypt_ex_arg arg;
-    memset(&arg, 0, sizeof(arg));
-    arg.policy_size = sizeof(arg);
-    int rc1 = ioctl(fd, MY_FS_IOC_GET_POLICY_EX, &arg);
-    int e1 = errno;
-    unsigned char buf[64]; memset(buf, 0, sizeof(buf));
-    int rc2 = ioctl(fd, FS_IOC_GET_ENCRYPTION_POLICY, buf);
-    int e2 = errno;
-    close(fd);
-    printf("EX sz=%zu num=0x%lx rc=%d errno=%d(%s) pol0=%02x | V1 num=0x%lx sz=%zu rc=%d errno=%d(%s) b0=%02x\n",
-        sizeof(arg), (unsigned long)MY_FS_IOC_GET_POLICY_EX, rc1, e1, strerror(e1), arg.policy[0],
-        (unsigned long)FS_IOC_GET_ENCRYPTION_POLICY, sizeof(struct fscrypt_policy), rc2, e2, strerror(e2), buf[0]);
     unsigned char pol[24];
-    if (rc1 == 0 && arg.policy[0] != 0) {
-        memcpy(pol, arg.policy, 24);
-        char hex[49]; hex_encode(pol, 24, hex);
-        char keyid[33]; hex_encode(pol+8, 16, keyid);
-        printf("v=%u hex=%s keyid=%s\n", pol[0], hex, keyid);
-        return 0;
-    }
-    if (rc2 == 0 && buf[0] != 0) {
-        char hex[49]; hex_encode(buf, 24, hex);
-        printf("v1 hex=%s\n", hex);
-        return 0;
-    }
+    int r = get_policy24_fd(fd, pol);
+    close(fd);
+    if (r < 0) { printf("ERR %d (%s)\n", r, strerror(-r)); return 1; }
+    if (r == 0) { printf("NO_POLICY\n"); return 0; }
+    char hex[49]; hex_encode(pol, 24, hex);
+    char keyid[33]; hex_encode(pol+8, 16, keyid);
+    printf("v=%u modes=%u/%u flags=0x%02x log2du=%u hex=%s keyid=%s\n", pol[0], pol[1], pol[2], pol[3], pol[4], hex, keyid);
     return 0;
 }
 
@@ -183,7 +155,7 @@ static int set_policy24_fd(int fd, const unsigned char pol24[24]) {
     unsigned char cur[24];
     int r = get_policy24_fd(fd, cur);
     if (r == 1 && memcmp(cur, pol24, 24) == 0) return 0;
-    if (ioctl(fd, FS_IOC_SET_ENCRYPTION_POLICY, pol24) == 0) return 0;
+    if (ioctl(fd, MY_FS_IOC_SET_POLICY, pol24) == 0) return 0;
     if (errno == EEXIST) {
         r = get_policy24_fd(fd, cur);
         if (r == 1 && memcmp(cur, pol24, 24) == 0) return 0;
@@ -531,27 +503,19 @@ static int walk_verify(const char *s, const char *d) {
             struct dirent *de;
             while ((de = readdir(dd)) != NULL) {
                 if (strcmp(de->d_name,".")==0 || strcmp(de->d_name,"..")==0) continue;
-                struct stat tmp;
-                char *sp = NULL;
+                char *sp=NULL, *dp=NULL;
+                if (asprintf(&dp, "%s/%s", d, de->d_name) < 0) continue;
                 if (asprintf(&sp, "%s/%s", s, de->d_name) >= 0) {
-                    if (lstat(sp, &tmp) != 0) {
-                        if (!S_ISSOCK(tmp.st_mode)) {}
-                        /* check if socket in dest instead */
-                        struct stat dtmp;
-                        char *dp=NULL;
-                        if (asprintf(&dp, "%s/%s", d, de->d_name) >= 0) {
-                            if (lstat(dp, &dtmp) == 0 && !S_ISSOCK(dtmp.st_mode)) {
-                                /* Is src a socket? */
-                                struct stat ssock;
-                                if (lstat(sp, &ssock) != 0 || !S_ISSOCK(ssock.st_mode)) {
-                                    v_extra++; if (v_extra <= 30) fprintf(stderr, "EXTRA_IN_DST %s\n", dp);
-                                }
-                            }
-                            free(dp);
+                    struct stat ss2, ds2;
+                    if (lstat(dp, &ds2) == 0 && !S_ISSOCK(ds2.st_mode)) {
+                        if (lstat(sp, &ss2) != 0 || S_ISSOCK(ss2.st_mode)) {
+                            v_extra++;
+                            if (v_extra <= 30) fprintf(stderr, "EXTRA_IN_DST %s\n", dp);
                         }
                     }
                     free(sp);
                 }
+                free(dp);
             }
             closedir(dd);
         }
