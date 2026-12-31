@@ -1,0 +1,31 @@
+name: build-unixnu-tools
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: assemble
+      - name: Build static aarch64 unixnu_tool
+        run: |
+          set -euo pipefail
+          (command -v aarch64-linux-gnu-gcc || (sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu))
+          aarch64-linux-gnu-gcc --version
+          mkdir -p out_tools
+          aarch64-linux-gnu-gcc -static -O2 -Wall -Wextra -o out_tools/unixnu_tool tools/unixnu_tool.c
+          file out_tools/unixnu_tool
+          sha256sum out_tools/unixnu_tool | tee out_tools/SHA256SUMS.txt
+      - name: Upload to Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: unixnu-tools-1
+        run: |
+          set -euo pipefail
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "unixnu static tools" --notes "static aarch64 unixnu_tool" --target assemble
+          gh release upload "$TAG" out_tools/unixnu_tool out_tools/SHA256SUMS.txt --clobber
