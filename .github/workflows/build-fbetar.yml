@@ -38,15 +38,16 @@ jobs:
           mkdir -p out_fbetar
           "$CLANG" -O2 -Wall -o out_fbetar/fbe_tar tools/fbe_tar.c -Lprebuilt -Wl,--no-as-needed -ltar -Wl,--allow-shlib-undefined
           "$CLANG" -O2 -Wall -Wl,-rpath,/system/lib64 -o out_fbetar/meta_mount tools/meta_mount.c -Lprebuilt -Wl,--no-as-needed -ltar -Wl,--allow-shlib-undefined
+          "$CLANG" -O2 -Wall -Wl,-rpath,/system/lib64 -o out_fbetar/fbe_unlock tools/fbe_unlock.c -Lprebuilt -Wl,--no-as-needed -ltar -Wl,--allow-shlib-undefined
           readelf -l out_fbetar/fbe_tar | grep INTERP -A 1
           readelf -d out_fbetar/fbe_tar | grep -E 'NEEDED|RUNPATH'
           readelf -d out_fbetar/meta_mount | grep -E 'NEEDED|RUNPATH'
           nm -D out_fbetar/meta_mount | grep fscrypt_mount_metadata || true
-          (cd out_fbetar && sha256sum fbe_tar meta_mount | tee SHA256_LOCAL.txt)
+          (cd out_fbetar && sha256sum fbe_tar meta_mount fbe_unlock | tee SHA256_LOCAL.txt)
           cp out_fbetar/SHA256_LOCAL.txt out_fbetar/fbe_tar.sha256
       - name: Upload to Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          gh release upload unixnu-tools-1 out_fbetar/fbe_tar out_fbetar/fbe_tar.sha256 out_fbetar/meta_mount --clobber
+          gh release upload unixnu-tools-1 out_fbetar/fbe_tar out_fbetar/fbe_tar.sha256 out_fbetar/meta_mount out_fbetar/fbe_unlock --clobber
