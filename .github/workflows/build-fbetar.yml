@@ -1,0 +1,49 @@
+name: build-fbetar
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: assemble
+      - name: Fetch TWRP libtar.so
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p prebuilt
+          gh release download unixnu-tools-1 --repo "$GITHUB_REPOSITORY" --pattern libtar.so --dir prebuilt --clobber
+          ls -la prebuilt/libtar.so
+      - name: Compile fbe_tar (Android NDK bionic)
+        run: |
+          set -euo pipefail
+          NDK_DIR="${ANDROID_NDK:-${ANDROID_NDK_HOME:-}}"
+          if [ -z "$NDK_DIR" ]; then NDK_DIR=$(dirname $(dirname $(find /usr/local/lib/android/sdk -maxdepth 4 -name ndk -type d | head -n1)) 2>/dev/null || true); fi
+          echo "NDK candidates:"; ls -d /usr/local/lib/android/sdk/ndk/* 2>/dev/null || true
+          CLANG=$(ls /usr/local/lib/android/sdk/ndk/*/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android29-clang 2>/dev/null | head -n1 || true)
+          if [ -z "$CLANG" ]; then
+            CLANG=$(find /usr/local/lib/android/sdk/ndk /opt -name 'aarch64-linux-android*-clang' -type f 2>/dev/null | sort -V | tail -n1 || true)
+          fi
+          if [ -z "$CLANG" ] && [ -n "$NDK_DIR" ]; then
+            CLANG=$(find "$NDK_DIR" -name 'aarch64-linux-android*-clang' | sort -V | tail -n1)
+          fi
+          echo "Using clang: $CLANG"
+          "$CLANG" --version
+          mkdir -p out_fbetar
+          "$CLANG" -O2 -Wall -o out_fbetar/fbe_tar tools/fbe_tar.c -Lprebuilt -Wl,--no-as-needed -ltar -Wl,--allow-shlib-undefined
+          readelf -l out_fbetar/fbe_tar | grep INTERP -A 1
+          readelf -d out_fbetar/fbe_tar | grep -E 'NEEDED|RUNPATH'
+          nm -D out_fbetar/fbe_tar | grep -E ' (tar_open|tar_append_file|tar_extract_file|th_read|Decrypt_DE)$' || true
+          (cd out_fbetar && sha256sum fbe_tar | tee fbe_tar.sha256)
+      - name: Upload to Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release upload unixnu-tools-1 out_fbetar/fbe_tar out_fbetar/fbe_tar.sha256 --clobber
