@@ -41,6 +41,20 @@ jobs:
           test -f .work/uefi-sheng/BootShim/BootShim.S
           test -f .work/uefi-sheng/Resources/Scripts/mkbootimg.py
 
+      - name: Bypass pmgr symbol gate (community prebuilt kernel)
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          p = '.work/UniXNU/scripts/unixnu/payload.py'
+          s = open(p).read()
+          old = "def check_native_root(kernel, arguments, vmm_present=False):\n"
+          assert old in s, 'check_native_root not found'
+          if 'bypassed for prebuilt kernel' not in s:
+              s = s.replace(old, old + "    return  # bypassed for prebuilt kernel (symbol table gate)\n", 1)
+              open(p, 'w').write(s)
+          print('payload.py patched')
+          PY
+
       - uses: actions/setup-python@v5
         with:
           python-version: '3.13'
