@@ -90,13 +90,25 @@ jobs:
           python3 ./unixnu fetch
           python3 ./unixnu tree
 
+      - name: Pack kernel into the LZMA payload format (8-byte raw length at offset 5)
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import lzma, struct
+          k = open('.work/kernel.macho', 'rb').read()
+          p = bytearray(lzma.compress(k, format=lzma.FORMAT_ALONE, preset=4))
+          struct.pack_into('<Q', p, 5, len(k))
+          open('.work/kernel.lzma', 'wb').write(p)
+          print('raw', len(k), 'lzma', len(p), hex(len(p)))
+          PY
+
       - name: Build payload FAT
         run: |
           set -euo pipefail
           cd .work/UniXNU
           python3 ./unixnu build payload \
             --uefi "$GITHUB_WORKSPACE/.work/uefi-sheng" \
-            --kernel ../kernel.macho \
+            --kernel ../kernel.lzma \
             --data-ramdisk ../data.dbr \
             --trust-cache "$GITHUB_WORKSPACE/assets/verified/v55-nativemetal-touch-wifi.trustcache" \
             --gpu-addon "$GITHUB_WORKSPACE/assets/verified/v55-nativemetal-touch-wifi-bt.gpuaddon" \
