@@ -681,7 +681,7 @@ static int cmd_verifytar(const char *tar_in, const char *scratch_dir) {
 /* ---- bootstrap: extract only user_keys, keystore dir, and spblob dirs without requiring key maps ---- */
 static int bootstrap_match(const char *fn) {
     if (strcmp(fn, "data/misc/vold") == 0 || strncmp(fn, "data/misc/vold/", 15) == 0) return 1;
-    if (strcmp(fn, "data/misc/keystore") == 0 || strncmp(fn, "data/misc/keystore/", 19) == 0) return 1;
+    if (strcmp(fn, "data/misc/keystore") == 0 || strncmp(fn, "data/misc/keystore/", 18) == 0) return 1;
     if (strncmp(fn, "data/system_de/", 15) == 0 && strstr(fn, "/spblob") != NULL) return 1;
     return 0;
 }
@@ -711,6 +711,8 @@ static int cmd_bootstrap(const char *tar_in) {
                 printf("BOOTSTRAP_ERR %s r=%d\n", dst, r);
             }
             extracted++;
+        } else if (typeflag == '0' || typeflag == 0) {
+            tar_skip_regfile(t);
         }
         n++;
         hr = th_read(t);
