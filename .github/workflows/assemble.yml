@@ -1,0 +1,155 @@
+name: TB710FU first-install image assembly
+# Assembles boot_b (UEFI boot image), vendor_boot_b (payload FAT with community kernel,
+# own Data seed, verified GPU addon + trustcache) and vbmeta_b, signed with a locally
+# generated RSA4096 key. Runs entirely on an Ubuntu runner; no device access.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  assemble:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Checkout device repo (assemble branch)
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Checkout pinned UniXNU framework
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: 0c1bac3d51a3009dca1708b15a5198f4b43d057a
+          path: .work/UniXNU
+          persist-credentials: false
+
+      - name: Sparse checkout uefi-sheng (BootShim + mkbootimg + Configs)
+        run: |
+          set -euo pipefail
+          git init -q .work/uefi-sheng
+          git -C .work/uefi-sheng remote add origin https://github.com/UniXNU/uefi-sheng.git
+          git -C .work/uefi-sheng fetch --depth 1 origin 66421cb7bb5694843aec8de1ca3d1de4c20cca38
+          git -C .work/uefi-sheng sparse-checkout init --cone
+          git -C .work/uefi-sheng sparse-checkout set BootShim Resources/Configs Resources/Scripts
+          git -C .work/uefi-sheng checkout -q FETCH_HEAD
+          cp uefi-overlay/Resources/Configs/tb710fu.toml .work/uefi-sheng/Resources/Configs/tb710fu.toml
+          test -f .work/uefi-sheng/BootShim/BootShim.S
+          test -f .work/uefi-sheng/Resources/Scripts/mkbootimg.py
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: Install host tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update -q
+          sudo apt-get install -y -q mtools dosfstools device-tree-compiler clang llvm lld openssl
+
+      - name: Fetch inputs (kernel, UEFI fd, live FDT, stock vendor_boot_a, Data seed)
+        run: |
+          set -euo pipefail
+          mkdir -p .work/in .work/out
+          cd .work/in
+          curl -fsSL -o kernel.tar.gz "https://github.com/skyinfly/UniXNU-tb710fu/releases/download/build-dev-sleep-v3/kernel-artifacts-52991551328.tar.gz"
+          tar -xzf kernel.tar.gz ./kernel/kernel.macho
+          mv kernel/kernel.macho ../kernel.macho
+          rm -f kernel.tar.gz
+          base="https://github.com/FSman101/UniXNU-tb710fu/releases/download/prep-assets"
+          curl -fsSL -o ../SILICIUM_UEFI.fd "$base/SILICIUM_UEFI.fd"
+          curl -fsSL -o ../live-fdt.dtb "$base/live-fdt.dtb"
+          curl -fsSL -o ../vendor_boot_a.img "$base/vendor_boot_a.img"
+          curl -fsSL -o ../data.dbr "$base/data.dbr"
+          ls -l ..
+          sha256sum ../kernel.macho ../SILICIUM_UEFI.fd ../data.dbr ../vendor_boot_a.img
+
+      - name: Resolve device config and assemble tree
+        run: |
+          set -euo pipefail
+          cd .work/UniXNU
+          python3 ./unixnu defconfig tb710fu_macos_defconfig -D "$GITHUB_WORKSPACE"
+          python3 ./unixnu fetch
+          python3 ./unixnu tree
+
+      - name: Build payload FAT
+        run: |
+          set -euo pipefail
+          cd .work/UniXNU
+          python3 ./unixnu build payload \
+            --uefi "$GITHUB_WORKSPACE/.work/uefi-sheng" \
+            --kernel ../kernel.macho \
+            --data-ramdisk ../data.dbr \
+            --trust-cache "$GITHUB_WORKSPACE/assets/verified/v55-nativemetal-touch-wifi.trustcache" \
+            --gpu-addon "$GITHUB_WORKSPACE/assets/verified/v55-nativemetal-touch-wifi-bt.gpuaddon" \
+            --unique-chip-id 0xc84050bc
+          find out -name payload.img -exec ls -l {} \;
+
+      - name: Pack boot_b image (UEFI BootShim + fd + live FDT, no ramdisk)
+        run: |
+          set -euo pipefail
+          cd .work/UniXNU
+          python3 ./unixnu bootimg \
+            --uefi "$GITHUB_WORKSPACE/.work/uefi-sheng" \
+            --fd ../SILICIUM_UEFI.fd \
+            --dtb ../live-fdt.dtb \
+            --ramdisk none \
+            -o ../out/boot_b.img
+          ls -l ../out/boot_b.img
+
+      - name: Pack vendor_boot_b image from stock + payload
+        run: |
+          set -euo pipefail
+          cd .work/UniXNU
+          PAYLOAD=$(find out -name payload.img | head -1)
+          test -n "$PAYLOAD"
+          python3 ./unixnu vendor_boot \
+            --stock ../vendor_boot_a.img \
+            --ramdisk "$PAYLOAD" \
+            --ramdisk-addr 0x2400000 \
+            -o ../out/vendor_boot_b.img
+          ls -l ../out/vendor_boot_b.img
+
+      - name: Fetch avbtool and sign boot_b / vendor_boot_b / vbmeta_b
+        run: |
+          set -euo pipefail
+          cd .work/out
+          curl -fsSL "https://android.googlesource.com/platform/external/avb/+/refs/heads/main/avbtool.py?format=TEXT" | base64 -d > avbtool.py
+          python3 -c "import ast,sys; ast.parse(open('avbtool.py').read())"
+          openssl genrsa -out key.pem 4096 2>/dev/null
+          PART=100663296
+          python3 avbtool.py add_hash_footer --image boot_b.img --partition_name boot \
+            --partition_size $PART --algorithm SHA256_RSA4096 --key key.pem
+          python3 avbtool.py add_hash_footer --image vendor_boot_b.img --partition_name vendor_boot \
+            --partition_size $PART --salt 00112233445566778899aabbccddeeff \
+            --algorithm SHA256_RSA4096 --key key.pem
+          python3 avbtool.py make_vbmeta_image --output vbmeta_b.img --flags 2 \
+            --include_descriptors_from_image boot_b.img \
+            --include_descriptors_from_image vendor_boot_b.img \
+            --algorithm SHA256_RSA4096 --key key.pem
+          python3 avbtool.py info_image --image vbmeta_b.img
+          for n in boot_b.img vendor_boot_b.img; do python3 avbtool.py verify_image --image $n --key key.pem; done
+          ls -l boot_b.img vendor_boot_b.img vbmeta_b.img
+          sha256sum boot_b.img vendor_boot_b.img vbmeta_b.img
+
+      - name: Collect outputs
+        if: always()
+        run: |
+          set -euo pipefail
+          mkdir -p .work/collect
+          cp -v .work/out/boot_b.img .work/out/vendor_boot_b.img .work/out/vbmeta_b.img .work/collect/ 2>/dev/null || true
+          cp -v .work/out/avbtool.py .work/collect/ 2>/dev/null || true
+          find .work/UniXNU/out -maxdepth 6 \( -name payload.json -o -name boot.json -o -name '*.log' \) -exec cp --parents {} .work/collect/ \; 2>/dev/null || true
+          ls -lR .work/collect | head -40
+
+      - name: Upload assembled images
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tb710fu-firstinstall-${{ github.run_id }}
+          path: .work/collect/
+          retention-days: 14
