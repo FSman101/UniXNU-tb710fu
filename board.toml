@@ -89,6 +89,12 @@ lba_bytes = 4096
 #                       that window (a firmware allocation, an undescribed gap)
 #                       instead of requiring one 5 GiB free run.
 # Evidence: docs/MEMORY_MAP_8GB.md, scripts/check-tb710fu-memory-map.py
+[firmware]
+config = "tb710fu"
+
+[device_tree]
+source = "dts/tb710fu.dts"
+
 [payload]
 # The FatFs volume DarwinBoot mounts from vendor_boot. 86 MiB holds the LZMA kernel (~24.2 MiB),
 # the macOS Data seed (~21.8 MiB), the TrustCache (~451 KiB) and future addons while staying
