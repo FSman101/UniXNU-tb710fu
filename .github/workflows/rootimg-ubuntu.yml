@@ -68,7 +68,10 @@ jobs:
           UNIXNU_UNIQUE_CHIP_ID: "0xc84050bc"
           PYTHONUNBUFFERED: "1"
         run: |
+          set -euo pipefail
+          rm -rf .work/rootimg
           python3 tools/build_root_linux.py 2>&1 | tee root-build.log
+          test "$(stat -c %s .work/rootimg/userdata-root.img)" -gt 15000000000
 
       - name: Split root image and upload to GitHub Release
         env:
@@ -77,6 +80,7 @@ jobs:
         run: |
           set -euo pipefail
           cd .work/rootimg
+          rm -f part-*
           split -b 2000m -d -a 2 userdata-root.img part-
           sha256sum userdata-root.img part-* > SHA256SUMS.txt
           cat SHA256SUMS.txt
