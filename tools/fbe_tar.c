@@ -16,6 +16,7 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/ioctl.h>
+#include <sys/mount.h>
 #include <fcntl.h>
 #include <unistd.h>
 #include <errno.h>
@@ -37,11 +38,22 @@ typedef struct { uint64_t cap_flag; uint64_t size; char* ptr; } sstring;
 extern uint8_t call_Decrypt_User(uint32_t user_id, const sstring* pw) __asm__("Decrypt_User");
 extern uint8_t lookup_ref_tar(const void* fep, unsigned char* out_desc16);
 
-static int ensure_keys_loaded(const char* pw) {
+static void remount_data(int ro) {
+    unsigned long flags = MS_REMOUNT | (ro ? MS_RDONLY : 0);
+    if (mount(NULL, "/data", NULL, flags, NULL) != 0) {
+        printf("REMOUNT_WARN ro=%d errno=%d %s\n", ro, errno, strerror(errno));
+    } else {
+        printf("REMOUNT_OK ro=%d\n", ro);
+    }
+}
+
+static int ensure_keys_loaded(const char* pw, int ro_after) {
+    remount_data(0);
     int r_de = Decrypt_DE();
     sstring s_pw; s_pw.cap_flag = 65ULL; s_pw.size = strlen(pw); s_pw.ptr = (char*)pw;
     uint8_t r_ce = call_Decrypt_User(0, &s_pw);
     printf("ENSURE_KEYS Decrypt_DE=%d Decrypt_User=%u\n", r_de, (unsigned)r_ce);
+    if (ro_after) remount_data(1);
     return (r_de == 1 && r_ce == 1) ? 0 : -1;
 }
 
@@ -222,7 +234,7 @@ static int append_item(TAR *t, const char *realp, const char *savep) {
 
 static int cmd_backup(const char *tar_out, const char *src_root, const char *save_prefix, const char *rules_path) {
     if (load_rules(rules_path) != 0) return 2;
-    if (ensure_keys_loaded("!") != 0) { fprintf(stderr, "backup: ensure_keys_loaded failed\n"); return 3; }
+    if (ensure_keys_loaded("!", 1) != 0) { fprintf(stderr, "backup: ensure_keys_loaded failed\n"); return 3; }
     TAR *t = NULL;
     if (tar_open(&t, tar_out, NULL, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600, OPT_FLAGS) != 0) {
         fprintf(stderr, "tar_open for write failed: %s\n", strerror(errno)); return 2;
@@ -261,7 +273,7 @@ static int unsafe_name(const char *fn) {
 }
 
 static int cmd_restore(const char *tar_in) {
-    if (ensure_keys_loaded("!") != 0) { fprintf(stderr, "restore: ensure_keys_loaded failed\n"); return 3; }
+    if (ensure_keys_loaded("!", 0) != 0) { fprintf(stderr, "restore: ensure_keys_loaded failed\n"); return 3; }
     TAR *t = NULL;
     if (tar_open(&t, tar_in, NULL, O_RDONLY | O_CLOEXEC, 0600, OPT_FLAGS) != 0) {
         fprintf(stderr, "tar_open for read failed: %s\n", strerror(errno)); return 2;
@@ -629,7 +641,7 @@ static int set_policy_24(const char *dir, const unsigned char pol24[24]) {
 
 static int cmd_fix_policies(const char *tar_in, const char *rules_path) {
     if (load_rules(rules_path) != 0) return 2;
-    if (ensure_keys_loaded("!") != 0) { fprintf(stderr, "fix-policies: ensure_keys_loaded failed\n"); return 3; }
+    if (ensure_keys_loaded("!", 1) != 0) { fprintf(stderr, "fix-policies: ensure_keys_loaded failed\n"); return 3; }
     TAR *t = NULL;
     if (tar_open(&t, tar_in, NULL, O_RDONLY | O_CLOEXEC, 0600, OPT_FLAGS) != 0) {
         fprintf(stderr, "fix-policies tar_open failed\n"); return 2;
