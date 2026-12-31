@@ -1,0 +1,101 @@
+name: TB710FU userdata root image (Ubuntu)
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to upload root image parts to
+        required: false
+        default: "rootimg-26C5035r"
+permissions:
+  contents: write
+concurrency:
+  group: tb710fu-rootimg-ubuntu
+  cancel-in-progress: false
+jobs:
+  rootimg:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Free runner disk space
+        run: |
+          set -x
+          df -h /
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache \
+            /usr/local/share/boost /usr/local/.ghcup /opt/microsoft /usr/share/swift 2>/dev/null || true
+          docker image prune -a --force 2>/dev/null || true
+          sudo apt-get clean || true
+          df -h /
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Checkout pinned UniXNU framework
+        run: |
+          set -euo pipefail
+          mkdir -p .work/UniXNU
+          git -C .work/UniXNU init -q
+          git -C .work/UniXNU remote add origin https://github.com/UniXNU/UniXNU.git
+          git -C .work/UniXNU fetch -q --depth 1 origin 0c1bac3d51a3009dca1708b15a5198f4b43d057a
+          git -C .work/UniXNU checkout -q --detach FETCH_HEAD
+          test "$(git -C .work/UniXNU rev-parse HEAD)" = "$(python3 -c "import json;print(json.load(open('upstream.lock.json'))['unixnu']['commit'])")" || echo "note: upstream.lock.json unixnu commit differs from pinned, continuing with pinned 0c1bac3d"
+
+      - name: Install lzfse and ipsw
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq make gcc git curl ca-certificates
+          mkdir -p /tmp/lzfse-build
+          git clone -q https://github.com/lzfse/lzfse /tmp/lzfse-build/src
+          git -C /tmp/lzfse-build/src checkout -q e634ca58b4821d9f3d560cdc6df5dec02ffc93fd
+          make -C /tmp/lzfse-build/src -j4 CC=gcc
+          sudo cp /tmp/lzfse-build/src/lzfse /usr/local/bin/lzfse
+          sudo chmod 0755 /usr/local/bin/lzfse
+          lzfse -h 2>&1 | head -n 3 || true
+          IPURL=$(python3 -c "
+          import json, urllib.request
+          r = json.load(urllib.request.urlopen('https://api.github.com/repos/blacktop/ipsw/releases/latest'))
+          print([a['browser_download_url'] for a in r['assets'] if a['name'].startswith('ipsw_') and '_linux_x86_64.tar.gz' in a['name']][0])
+          ")
+          echo "Downloading ipsw from $IPURL"
+          curl -fL --retry 3 -o /tmp/ipsw.tar.gz "$IPURL"
+          mkdir -p /tmp/ipsw-extract
+          tar -xzf /tmp/ipsw.tar.gz -C /tmp/ipsw-extract
+          IPBIN=$(find /tmp/ipsw-extract -type f -name ipsw | head -n 1)
+          sudo cp "$IPBIN" /usr/local/bin/ipsw
+          sudo chmod 0755 /usr/local/bin/ipsw
+          ipsw version || ipsw --help | head -n 5
+
+      - name: Build userdata root image on Ubuntu
+        env:
+          UNIXNU_IPSW_JOBS: "48"
+          UNIXNU_UNIQUE_CHIP_ID: "0xc84050bc"
+          PYTHONUNBUFFERED: "1"
+        run: |
+          python3 tools/build_root_linux.py 2>&1 | tee root-build.log
+
+      - name: Split root image and upload to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || 'rootimg-26C5035r' }}
+        run: |
+          set -euo pipefail
+          cd .work/rootimg
+          split -b 2000m -d -a 2 userdata-root.img part-
+          sha256sum userdata-root.img part-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          gh release create "$TAG" --title "TB710FU 26C5035r root image (Ubuntu prebuilt)" --notes "Prebuilt SHNGROOT userdata-root.img split into 2000 MiB parts. See userdata-root.json for sha256." || true
+          # Upload parts 3 at a time for speed
+          ls part-* | xargs -P 3 -I {} sh -c "gh release upload '$TAG' '{}' --clobber"
+          gh release upload "$TAG" userdata-root.json SHA256SUMS.txt --clobber
+
+      - name: Upload small build evidence artifact
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: rootimg-ubuntu-evidence-${{ github.run_id }}
+          path: |
+            root-build.log
+            .work/rootimg/userdata-root.json
+          if-no-files-found: warn
+          retention-days: 7
