@@ -140,25 +140,30 @@ jobs:
             -o ../out/vendor_boot_b.img
           ls -l ../out/vendor_boot_b.img
 
-      - name: Fetch avbtool and sign boot_b / vendor_boot_b / vbmeta_b
+      - name: Fetch avbtool and sign boot / vendor_boot / vbmeta
         run: |
           set -euo pipefail
           cd .work/out
           curl -fsSL "https://android.googlesource.com/platform/external/avb/+/refs/heads/main/avbtool.py?format=TEXT" | base64 -d > avbtool.py
-          python3 -c "import ast,sys; ast.parse(open('avbtool.py').read())"
+          python3 -c "import ast; ast.parse(open('avbtool.py').read())"
           openssl genrsa -out key.pem 4096 2>/dev/null
+          cp boot_b.img boot.img
+          cp vendor_boot_b.img vendor_boot.img
           PART=100663296
-          python3 avbtool.py add_hash_footer --image boot_b.img --partition_name boot \
+          python3 avbtool.py add_hash_footer --image boot.img --partition_name boot \
             --partition_size $PART --algorithm SHA256_RSA4096 --key key.pem
-          python3 avbtool.py add_hash_footer --image vendor_boot_b.img --partition_name vendor_boot \
+          python3 avbtool.py add_hash_footer --image vendor_boot.img --partition_name vendor_boot \
             --partition_size $PART --salt 00112233445566778899aabbccddeeff \
             --algorithm SHA256_RSA4096 --key key.pem
-          python3 avbtool.py make_vbmeta_image --output vbmeta_b.img --flags 2 \
-            --include_descriptors_from_image boot_b.img \
-            --include_descriptors_from_image vendor_boot_b.img \
+          python3 avbtool.py make_vbmeta_image --output vbmeta.img --flags 2 \
+            --include_descriptors_from_image boot.img \
+            --include_descriptors_from_image vendor_boot.img \
             --algorithm SHA256_RSA4096 --key key.pem
-          python3 avbtool.py info_image --image vbmeta_b.img
-          for n in boot_b.img vendor_boot_b.img; do python3 avbtool.py verify_image --image $n --key key.pem; done
+          python3 avbtool.py info_image --image vbmeta.img
+          for n in boot.img vendor_boot.img; do python3 avbtool.py verify_image --image $n --key key.pem; done
+          mv boot.img boot_b.img
+          mv vendor_boot.img vendor_boot_b.img
+          mv vbmeta.img vbmeta_b.img
           ls -l boot_b.img vendor_boot_b.img vbmeta_b.img
           sha256sum boot_b.img vendor_boot_b.img vbmeta_b.img
 
