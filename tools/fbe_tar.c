@@ -687,41 +687,74 @@ static int bootstrap_match(const char *fn) {
 }
 
 static int cmd_bootstrap(const char *tar_in) {
+    /* Raw, policy-free extraction of bootstrap key dirs/files. Never calls tar_extract_file,
+     * so libtar policy tables / xattrs cannot interfere. Exact 512-byte alignment maintained. */
     TAR *t = NULL;
     if (tar_open(&t, tar_in, NULL, O_RDONLY | O_CLOEXEC, 0600, OPT_FLAGS) != 0) {
         fprintf(stderr, "bootstrap tar_open failed\n"); return 2;
     }
-    int devnull = open("/dev/null", O_WRONLY | O_CLOEXEC);
-    if (devnull < 0) devnull = 1;
     uint64_t n = 0, extracted = 0, errs = 0;
+    int tfd = tar_fd(t);
     int hr = th_read(t);
     while (hr == 0) {
         const char *fn = th_get_pathname(t);
         char typeflag = TAR_TYPEFLAG(t);
-        if (unsafe_name(fn)) {
-            if (typeflag == '0' || typeflag == 0) tar_skip_regfile(t);
-            hr = th_read(t); continue;
-        }
-        if (bootstrap_match(fn)) {
-            char dst[8192];
-            snprintf(dst, sizeof(dst), "/%s", fn);
-            int r = tar_extract_file(t, dst, "", &devnull);
-            if (r != 0 && typeflag != '5') {
-                errs++;
-                printf("BOOTSTRAP_ERR %s r=%d\n", dst, r);
+        const char *th = (const char *)t + 32; /* TAR.th_buf verified offset */
+        if (typeflag == '0' || typeflag == 0 || typeflag == '5') {
+            /* parse octal size at offset 124 (handle base-256 leading high bit too) */
+            const unsigned char *sb = (const unsigned char *)th + 124;
+            uint64_t fsize = 0;
+            if (sb[0] & 0x80) { for (int k=1;k<12;k++) fsize=(fsize<<8)|sb[k]; }
+            else { for (int k=0;k<12;k++) { if (sb[k]>='0'&&sb[k]<='7') fsize=(fsize<<3)+(sb[k]-'0'); } }
+            if (!unsafe_name(fn) && bootstrap_match(fn)) {
+                char dst[8192];
+                snprintf(dst, sizeof(dst), "/%s", fn);
+                int tr = 0;
+                if (typeflag == '5') {
+                    if (mkdir(dst, 0700) != 0 && errno != EEXIST) tr = -1;
+                } else {
+                    int fdout = open(dst, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
+                    if (fdout < 0) tr = -2;
+                    else {
+                        uint64_t left = fsize;
+                        unsigned char buf[131072];
+                        while (left > 0) {
+                            size_t want = left > sizeof(buf) ? sizeof(buf) : (size_t)left;
+                            ssize_t got = read(tfd, buf, want);
+                            if (got < 0 && errno == EINTR) continue;
+                            if (got <= 0) { tr = -3; break; }
+                            ssize_t off = 0;
+                            while (off < got) { ssize_t w = write(fdout, buf + off, (size_t)(got - off)); if (w <= 0) { if (w < 0 && errno==EINTR) continue; tr = -4; break; } off += w; }
+                            if (tr != 0) break;
+                            left -= (uint64_t)got;
+                        }
+                        close(fdout);
+                    }
+                    uint64_t padded = (fsize + 511ULL) & ~511ULL;
+                    if (padded > fsize) lseek(tfd, (off_t)(padded - fsize), SEEK_CUR);
+                }
+                if (tr != 0) { errs++; printf("BOOTSTRAP_RAW_ERR %s tr=%d\n", dst, tr); }
+                extracted++;
+            } else {
+                if (typeflag == '0' || typeflag == 0) {
+                    uint64_t padded = (fsize + 511ULL) & ~511ULL;
+                    if (padded > 0 && lseek(tfd, (off_t)padded, SEEK_CUR) < 0) {
+                        if (fsize > 0) tar_skip_regfile(t);
+                    }
+                }
             }
-            extracted++;
-        } else if (typeflag == '0' || typeflag == 0) {
+        } else if (typeflag != '5') {
+            /* non-regular metadata entry: use libtar skip or th_read next (size 0 normally) */
             tar_skip_regfile(t);
         }
         n++;
         hr = th_read(t);
     }
-    if (devnull != 1) close(devnull);
     tar_close(t);
-    printf("BOOTSTRAP_%s scanned=%llu extracted=%llu errs=%llu\n", errs ? "FAIL" : "DONE",
-           (unsigned long long)n, (unsigned long long)extracted, (unsigned long long)errs);
-    return errs ? 1 : 0;
+    int ok = (errs == 0 && extracted > 5 && (hr == 1));
+    printf("BOOTSTRAP_%s scanned=%llu extracted=%llu errs=%llu th_end=%d\n", ok ? "DONE" : "FAIL",
+           (unsigned long long)n, (unsigned long long)extracted, (unsigned long long)errs, hr);
+    return ok ? 0 : 1;
 }
 
 /* ---- fix-policies: force-apply symbolic policy refs from tar onto all restored dirs (handles pre-existing dirs) ---- */
