@@ -569,111 +569,54 @@ static int find_dm_devnum(const char *name, unsigned *maj, unsigned *min) {
     return found ? 0 : -1;
 }
 
-static int cmd_dm_create_linear(const char *name, const char *major_minor, unsigned long long start512, unsigned long long len512, int readonly) {
-    size_t base_sz = sizeof(struct dm_ioctl) + sizeof(struct dm_target_spec) + 256;
-    size_t buf_sz = (base_sz + 7) & ~7ULL;
-    char *buf = calloc(1, buf_sz);
-    struct dm_ioctl *io = (struct dm_ioctl *)buf;
+static void fill_target(struct dm_ioctl *io, const char *name, unsigned char *buf, size_t buf_sz,
+                        const char *type, unsigned long long start512, unsigned long long len512,
+                        const char *params, unsigned char ver[3]) {
+    memset(buf, 0, buf_sz);
+    io->version[0]=ver[0]; io->version[1]=ver[1]; io->version[2]=ver[2];
     snprintf(io->name, DM_NAME_LEN, "%s", name);
     io->data_start = sizeof(struct dm_ioctl);
     io->data_size = buf_sz;
     io->target_count = 1;
-    io->flags = readonly ? DM_READONLY_FLAG : 0;
-    struct dm_target_spec *ts = (struct dm_target_spec *)((char *)buf + io->data_start);
+    io->flags = 0;
+    struct dm_target_spec *ts = (struct dm_target_spec *)((char *)io + io->data_start);
     ts->sector_start = start512;
     ts->length = len512;
-    strcpy(ts->target_type, "linear");
-    snprintf((char *)ts + sizeof(struct dm_target_spec), 200, "%s %llu", major_minor, start512);
-    ts->next = (sizeof(struct dm_target_spec) + strlen((char *)ts + sizeof(struct dm_target_spec)) + 1 + 7) & ~7ULL;
+    strcpy(ts->target_type, type);
+    size_t plen = strlen(params);
+    memcpy((char *)ts + sizeof(struct dm_target_spec), params, plen + 1);
+    ts->next = (sizeof(struct dm_target_spec) + plen + 1 + 7) & ~(size_t)7;
+}
 
-    /* Open control fd to call version + create + load + resume on same fd */
+static int do_dm_create(const char *name, const char *type, unsigned long long start512,
+                        unsigned long long len512, const char *params) {
+    size_t base_sz = sizeof(struct dm_ioctl) + sizeof(struct dm_target_spec) + strlen(params) + 64;
+    size_t buf_sz = (base_sz + 7) & ~(size_t)7;
+    unsigned char *buf = malloc(buf_sz);
+    struct dm_ioctl *io = (struct dm_ioctl *)buf;
+    unsigned char ver[3] = {4, 47, 0};
+
     int fd = open("/dev/device-mapper", O_RDWR | O_CLOEXEC);
     if (fd < 0) { perror("open control"); free(buf); return 2; }
     struct dm_ioctl vio; memset(&vio, 0, sizeof(vio));
-    vio.version[0] = 4; vio.version[1] = 0; vio.version[2] = 0;
-    if (ioctl(fd, DM_VERSION, &vio) == 0) {
-        memcpy(io->version, vio.version, sizeof(io->version));
-    } else {
-        perror("DM_VERSION"); close(fd); free(buf); return 2;
-    }
-    if (ioctl(fd, DM_DEV_CREATE, io) != 0) {
-        perror("DM_DEV_CREATE"); close(fd); free(buf); return 2;
-    }
-    /* Reload table struct cleanly */
-    memset(io, 0, sizeof(struct dm_ioctl));
-    snprintf(io->name, DM_NAME_LEN, "%s", name);
-    io->version[0] = vio.version[0]; io->version[1] = vio.version[1]; io->version[2] = vio.version[2];
-    io->data_start = sizeof(struct dm_ioctl);
-    io->data_size = buf_sz;
-    io->target_count = 1;
-    io->flags = readonly ? DM_READONLY_FLAG : 0;
-    ts = (struct dm_target_spec *)(buf + io->data_start);
-    ts->sector_start = 0;
-    ts->length = len512;
-    strcpy(ts->target_type, "linear");
-    snprintf((char *)ts + sizeof(struct dm_target_spec), 200, "%s %llu", major_minor, start512);
-    ts->next = (sizeof(struct dm_target_spec) + strlen((char *)ts + sizeof(struct dm_target_spec)) + 1 + 7) & ~7ULL;
+    vio.version[0]=4; vio.version[1]=47; vio.version[2]=0;
+    if (ioctl(fd, DM_VERSION, &vio) == 0) { ver[0]=vio.version[0]; ver[1]=vio.version[1]; ver[2]=vio.version[2]; }
+
+    fill_target(io, name, buf, buf_sz, type, start512, len512, params, ver);
+    io->sector_start = 0;
+    if (ioctl(fd, DM_DEV_CREATE, io) != 0) { perror("DM_DEV_CREATE"); close(fd); free(buf); return 2; }
+
+    fill_target(io, name, buf, buf_sz, type, start512, len512, params, ver);
     if (ioctl(fd, DM_TABLE_LOAD, io) != 0) {
         perror("DM_TABLE_LOAD");
         struct dm_ioctl ddel; memset(&ddel, 0, sizeof(ddel));
-        memcpy(ddel.version, vio.version, 3);
+        ddel.version[0]=ver[0]; ddel.version[1]=ver[1]; ddel.version[2]=ver[2];
         snprintf(ddel.name, DM_NAME_LEN, "%s", name);
         ioctl(fd, DM_DEV_REMOVE, &ddel);
         close(fd); free(buf); return 2;
     }
     struct dm_ioctl rio; memset(&rio, 0, sizeof(rio));
-    memcpy(rio.version, vio.version, 3);
-    snprintf(rio.name, DM_NAME_LEN, "%s", name);
-    rio.flags = 0; /* resume */
-    if (ioctl(fd, DM_DEV_SUSPEND, &rio) != 0) {
-        perror("DM_DEV_SUSPEND(resume)");
-    }
-    close(fd);
-    free(buf);
-
-    unsigned maj=0, min=0;
-    for (int i=0;i<50;i++) {
-        if (find_dm_devnum(name, &maj, &min) == 0) break;
-        usleep(100000);
-    }
-    if (maj == 0 && min == 0) { fprintf(stderr, "Could not find dm devnum for %s\n", name); return 3; }
-    char node[256];
-    snprintf(node, sizeof(node), "/dev/unixnu_%s", name);
-    unlink(node);
-    if (mknod(node, S_IFBLK | 0600, makedev(maj, min)) != 0) {
-        perror("mknod"); return 4;
-    }
-    printf("CREATED %s major=%u minor=%u node=%s\n", name, maj, min, node);
-    return 0;
-}
-
-static int cmd_dm_create_defaultkey(const char *name, const char *target_params, unsigned long long len512, int readonly) {
-    size_t base_sz = sizeof(struct dm_ioctl) + sizeof(struct dm_target_spec) + strlen(target_params) + 64;
-    size_t buf_sz = (base_sz + 7) & ~7ULL;
-    char *buf = calloc(1, buf_sz);
-    struct dm_ioctl *io = (struct dm_ioctl *)buf;
-
-    int fd = open("/dev/device-mapper", O_RDWR | O_CLOEXEC);
-    if (fd < 0) { perror("open control"); free(buf); return 2; }
-    struct dm_ioctl vio; memset(&vio, 0, sizeof(vio));
-    if (ioctl(fd, DM_VERSION, &vio) != 0) { perror("DM_VERSION"); close(fd); free(buf); return 2; }
-
-    snprintf(io->name, DM_NAME_LEN, "%s", name);
-    memcpy(io->version, vio.version, 3);
-    io->data_start = sizeof(struct dm_ioctl);
-    io->data_size = buf_sz;
-    io->target_count = 1;
-    io->flags = readonly ? DM_READONLY_FLAG : 0;
-    struct dm_target_spec *ts = (struct dm_target_spec *)(buf + io->data_start);
-    ts->sector_start = 0; ts->length = len512;
-    strcpy(ts->target_type, "default-key");
-    strcpy((char *)ts + sizeof(struct dm_target_spec), target_params);
-    ts->next = (sizeof(struct dm_target_spec) + strlen(target_params) + 1 + 7) & ~7ULL;
-
-    if (ioctl(fd, DM_DEV_CREATE, io) != 0) { perror("DM_DEV_CREATE"); close(fd); free(buf); return 2; }
-    if (ioctl(fd, DM_TABLE_LOAD, io) != 0) { perror("DM_TABLE_LOAD"); close(fd); free(buf); return 2; }
-    struct dm_ioctl rio; memset(&rio, 0, sizeof(rio));
-    memcpy(rio.version, vio.version, 3);
+    rio.version[0]=ver[0]; rio.version[1]=ver[1]; rio.version[2]=ver[2];
     snprintf(rio.name, DM_NAME_LEN, "%s", name);
     rio.flags = 0;
     if (ioctl(fd, DM_DEV_SUSPEND, &rio) != 0) perror("DM_DEV_SUSPEND(resume)");
@@ -690,9 +633,19 @@ static int cmd_dm_create_defaultkey(const char *name, const char *target_params,
     return 0;
 }
 
+static int cmd_dm_create_linear(const char *name, const char *major_minor, unsigned long long start512, unsigned long long len512, int ro) {
+    char params[128];
+    snprintf(params, sizeof(params), "%s %llu", major_minor, start512);
+    return do_dm_create(name, "linear", start512, len512, params);
+}
+
+static int cmd_dm_create_defaultkey(const char *name, const char *target_params, unsigned long long len512, int ro) {
+    return do_dm_create(name, "default-key", 0, len512, target_params);
+}
+
 static int cmd_dm_remove(const char *name) {
     struct dm_ioctl io; memset(&io, 0, sizeof(io));
-    io.version[0]=4; io.version[1]=0; io.version[2]=0;
+    io.version[0]=4; io.version[1]=47; io.version[2]=0;
     snprintf(io.name, DM_NAME_LEN, "%s", name);
     int r = dm_ioctl_simple(DM_DEV_REMOVE, &io);
     char node[256]; snprintf(node, sizeof(node), "/dev/unixnu_%s", name);
