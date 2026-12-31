@@ -276,8 +276,73 @@ static int unsafe_name(const char *fn) {
     return 0;
 }
 
+static int do_restore_tar(const char *tar_in);
+static int cmd_bootstrap(const char *tar_in);
+
+static int rm_rf_rec(const char *path) {
+    struct stat st;
+    if (lstat(path, &st) != 0) return (errno == ENOENT) ? 0 : -1;
+    if (!S_ISDIR(st.st_mode)) return unlink(path) == 0 ? 0 : -1;
+    DIR *dp = opendir(path);
+    if (!dp) return -1;
+    struct dirent *de; int errs = 0;
+    while ((de = readdir(dp)) != NULL) {
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+        char sub[8192]; snprintf(sub, sizeof(sub), "%s/%s", path, de->d_name);
+        if (rm_rf_rec(sub) != 0) errs++;
+    }
+    closedir(dp);
+    if (rmdir(path) != 0) errs++;
+    return errs ? -1 : 0;
+}
+
+/* Restore onto a brand-new empty /data using ORIGINAL DE/CE keys loaded from bootstrap material.
+ * Order in one process:
+ *  1. Preconditions: /data must be completely empty (except . and ..).
+ *  2. Bootstrap user_keys, spblob, keystore from tar onto plain empty /data.
+ *  3. Decrypt_DE + Decrypt_User in-process -> loads original DE/CE master keys into kernel keyring
+ *     and populates libtar.so s_de_policies / s_ce_policies / de_key_raw_ref.
+ *  4. Delete all files/dirs under /data (keys remain in kernel keyring and libtar maps).
+ *     Verify /data is empty again (and root has NO_POLICY) so every dir is created fresh by tar.
+ *  5. Extract full tar -> every directory gets its policy at mkdir, every file is created encrypted.
+ */
+static int cmd_restore_clean(const char *tar_in) {
+    struct name_list pre;
+    if (list_dir("/data", &pre) != 0) { printf("RC_FAIL cannot list /data\n"); return 4; }
+    size_t pn = pre.n; free_names(&pre);
+    if (pn != 0) { printf("RC_FAIL /data not empty before start (%zu entries)\n", pn); return 4; }
+    remount_data(0);
+    printf("RC_STEP1 running bootstrap from tar...\n");
+    if (cmd_bootstrap(tar_in) != 0) { printf("RC_FAIL bootstrap failed\n"); return 5; }
+    printf("RC_STEP2 unlocking original DE/CE keys in-process...\n");
+    if (ensure_keys_loaded("!", 0) != 0) { printf("RC_FAIL ensure_keys_loaded failed\n"); return 6; }
+    printf("RC_STEP3 removing temporary bootstrap dirs from /data...\n");
+    struct name_list dl;
+    if (list_dir("/data", &dl) != 0) { printf("RC_FAIL list after bootstrap\n"); return 7; }
+    int rm_err = 0;
+    for (size_t i = 0; i < dl.n; i++) {
+        char p[8192]; snprintf(p, sizeof(p), "/data/%s", dl.v[i]);
+        if (rm_rf_rec(p) != 0) { rm_err++; printf("RC_RM_ERR %s\n", p); }
+    }
+    free_names(&dl);
+    sync();
+    struct name_list post;
+    if (list_dir("/data", &post) != 0) { printf("RC_FAIL post-clean list\n"); return 7; }
+    size_t qn = post.n; free_names(&post);
+    if (rm_err != 0 || qn != 0) { printf("RC_FAIL cleanup incomplete rm_err=%d remaining=%zu\n", rm_err, qn); return 8; }
+    printf("RC_STEP4 /data clean and empty, keys in kernel+libtar. Starting full restore...\n");
+    int r = do_restore_tar(tar_in);
+    sync();
+    printf("RC_FINAL_RESULT rc=%d\n", r);
+    return r;
+}
+
 static int cmd_restore(const char *tar_in) {
     if (ensure_keys_loaded("!", 0) != 0) { fprintf(stderr, "restore: ensure_keys_loaded failed\n"); return 3; }
+    return do_restore_tar(tar_in);
+}
+
+static int do_restore_tar(const char *tar_in) {
     TAR *t = NULL;
     if (tar_open(&t, tar_in, NULL, O_RDONLY | O_CLOEXEC, 0600, OPT_FLAGS) != 0) {
         fprintf(stderr, "tar_open for read failed: %s\n", strerror(errno)); return 2;
@@ -717,6 +782,7 @@ int main(int argc, char **argv) {
     if (strcmp(argv[1], "init-keys") == 0) return cmd_init_keys();
     if (strcmp(argv[1], "backup") == 0 && argc >= 6) return cmd_backup(argv[2], argv[3], argv[4], argv[5]);
     if (strcmp(argv[1], "restore") == 0 && argc >= 3) return cmd_restore(argv[2]);
+    if (strcmp(argv[1], "restore-clean") == 0 && argc >= 3) return cmd_restore_clean(argv[2]);
     if (strcmp(argv[1], "bootstrap") == 0 && argc >= 3) return cmd_bootstrap(argv[2]);
     if (strcmp(argv[1], "fix-policies") == 0 && argc >= 4) return cmd_fix_policies(argv[2], argv[3]);
     if (strcmp(argv[1], "readall") == 0 && argc >= 4) return cmd_readall(argv[2], argv[3]);
