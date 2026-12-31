@@ -52,11 +52,7 @@ jobs:
           sudo cp /tmp/lzfse-build/src/build/bin/lzfse /usr/local/bin/lzfse
           sudo chmod 0755 /usr/local/bin/lzfse
           lzfse -h 2>&1 | head -n 3 || true
-          IPURL=$(python3 -c "
-          import json, urllib.request
-          r = json.load(urllib.request.urlopen('https://api.github.com/repos/blacktop/ipsw/releases/latest'))
-          print([a['browser_download_url'] for a in r['assets'] if a['name'].startswith('ipsw_') and '_linux_x86_64.tar.gz' in a['name']][0])
-          ")
+          IPURL="https://github.com/blacktop/ipsw/releases/download/v3.1.764/ipsw_3.1.764_linux_x86_64.tar.gz"
           echo "Downloading ipsw from $IPURL"
           curl -fL --retry 3 -o /tmp/ipsw.tar.gz "$IPURL"
           mkdir -p /tmp/ipsw-extract
