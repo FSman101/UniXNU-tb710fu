@@ -19,8 +19,8 @@
 #include <linux/dm-ioctl.h>
 
 struct my_fscrypt_ex_arg {
+    uint64_t policy_size;
     unsigned char policy[24];
-    uint64_t size;
 };
 #define MY_FS_IOC_GET_POLICY_EX _IOWR('f', 30, struct my_fscrypt_ex_arg)
 
@@ -128,7 +128,7 @@ static int get_policy24_fd(int fd, unsigned char pol24[24]) {
     memset(pol24, 0, 24);
     struct my_fscrypt_ex_arg arg;
     memset(&arg, 0, sizeof(arg));
-    arg.size = sizeof(arg);
+    arg.policy_size = sizeof(arg);
     if (ioctl(fd, MY_FS_IOC_GET_POLICY_EX, &arg) == 0) {
         unsigned char *pstart = arg.policy;
         if (pstart[0] == 0) return 0;
