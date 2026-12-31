@@ -17,6 +17,7 @@
 #include <linux/fs.h>
 #include <linux/fscrypt.h>
 #include <linux/dm-ioctl.h>
+#include <linux/loop.h>
 #define MY_FS_IOC_SET_POLICY    0x800c6613UL
 #define MY_FS_IOC_GET_POLICY_EX 0xC0096616UL
 
@@ -635,7 +636,7 @@ static int do_dm_create(const char *name, const char *type, unsigned long long s
 static int cmd_dm_create_linear(const char *name, const char *major_minor, unsigned long long start512, unsigned long long len512, int ro) {
     char params[128];
     snprintf(params, sizeof(params), "%s %llu", major_minor, start512);
-    return do_dm_create(name, "linear", start512, len512, params);
+    return do_dm_create(name, "linear", 0, len512, params);
 }
 
 static int cmd_dm_create_defaultkey(const char *name, const char *target_params, unsigned long long len512, int ro) {
@@ -653,7 +654,20 @@ static int cmd_dm_remove(const char *name) {
     return r == 0 ? 0 : 1;
 }
 
+static int cmd_loop_bs(const char *dev, int bs) {
+    int fd = open(dev, O_RDWR | O_CLOEXEC);
+    if (fd < 0) { perror("open loop"); return 2; }
+    int r = ioctl(fd, LOOP_SET_BLOCK_SIZE, (unsigned long)bs);
+    if (r != 0) { perror("LOOP_SET_BLOCK_SIZE"); close(fd); return 1; }
+    unsigned long status = 0;
+    ioctl(fd, LOOP_GET_STATUS64, &status);
+    printf("LOOP_BS_OK %d\n", bs);
+    close(fd);
+    return 0;
+}
+
 int main(int argc, char **argv) {
+    setvbuf(stdout, NULL, _IONBF, 0);
     if (argc < 2) { fprintf(stderr, "usage: policy-get|policy-set|copy-tree|verify-tree|dm-linear|dm-defaultkey|dm-remove ...\n"); return 2; }
     if (strcmp(argv[1], "policy-get") == 0 && argc >= 3) return cmd_policy_get(argv[2]);
     if (strcmp(argv[1], "policy-set") == 0 && argc >= 4) return cmd_policy_set(argv[2], argv[3]);
@@ -661,6 +675,7 @@ int main(int argc, char **argv) {
     if (strcmp(argv[1], "verify-tree") == 0 && argc >= 4) return cmd_verify_tree(argv[2], argv[3]);
     if (strcmp(argv[1], "dm-linear") == 0 && argc >= 7) return cmd_dm_create_linear(argv[2], argv[3], strtoull(argv[4],NULL,10), strtoull(argv[5],NULL,10), atoi(argv[6]));
     if (strcmp(argv[1], "dm-defaultkey") == 0 && argc >= 6) return cmd_dm_create_defaultkey(argv[2], argv[3], strtoull(argv[4],NULL,10), atoi(argv[5]));
+    if (strcmp(argv[1], "loop-bs") == 0 && argc >= 4) return cmd_loop_bs(argv[2], atoi(argv[3]));
     if (strcmp(argv[1], "dm-remove") == 0 && argc >= 3) return cmd_dm_remove(argv[2]);
     fprintf(stderr, "bad args\n");
     return 2;
