@@ -18,9 +18,11 @@
 #include <linux/fscrypt.h>
 #include <linux/dm-ioctl.h>
 
-#ifndef FS_IOC_GET_ENCRYPTION_POLICY_EX
-#define FS_IOC_GET_ENCRYPTION_POLICY_EX _IOWR('f', 30, struct fscrypt_get_policy_ex_arg)
-#endif
+struct my_fscrypt_ex_arg {
+    unsigned char policy[24];
+    uint64_t size;
+};
+#define MY_FS_IOC_GET_POLICY_EX _IOWR('f', 30, struct my_fscrypt_ex_arg)
 
 /* ---------- Minimal SHA-256 ---------- */
 typedef struct {
@@ -124,11 +126,11 @@ static int hex_decode(const char *s, unsigned char *out, int n) {
 /* ---------- FBE policy helpers ---------- */
 static int get_policy24_fd(int fd, unsigned char pol24[24]) {
     memset(pol24, 0, 24);
-    struct fscrypt_get_policy_ex_arg arg;
+    struct my_fscrypt_ex_arg arg;
     memset(&arg, 0, sizeof(arg));
     arg.size = sizeof(arg);
-    if (ioctl(fd, FS_IOC_GET_ENCRYPTION_POLICY_EX, &arg) == 0) {
-        unsigned char *pstart = (unsigned char *)&arg + sizeof(__u64);
+    if (ioctl(fd, MY_FS_IOC_GET_POLICY_EX, &arg) == 0) {
+        unsigned char *pstart = arg.policy;
         if (pstart[0] == 0) return 0;
         memcpy(pol24, pstart, 24);
         return 1;
@@ -593,9 +595,9 @@ static int cmd_dm_create_linear(const char *name, const char *major_minor, unsig
     io->data_start = sizeof(struct dm_ioctl);
     io->data_size = buf_sz;
     io->target_count = 1;
-    io->flags = readonly ? DM_RDONLY_FLAG : 0;
+    io->flags = readonly ? DM_READONLY_FLAG : 0;
     struct dm_target_spec *ts = (struct dm_target_spec *)((char *)buf + io->data_start);
-    ts->start = start512;
+    ts->sector_start = start512;
     ts->length = len512;
     strcpy(ts->target_type, "linear");
     snprintf((char *)ts + sizeof(struct dm_target_spec), 200, "%s %llu", major_minor, start512);
@@ -621,9 +623,9 @@ static int cmd_dm_create_linear(const char *name, const char *major_minor, unsig
     io->data_start = sizeof(struct dm_ioctl);
     io->data_size = buf_sz;
     io->target_count = 1;
-    io->flags = readonly ? DM_RDONLY_FLAG : 0;
+    io->flags = readonly ? DM_READONLY_FLAG : 0;
     ts = (struct dm_target_spec *)(buf + io->data_start);
-    ts->start = 0;
+    ts->sector_start = 0;
     ts->length = len512;
     strcpy(ts->target_type, "linear");
     snprintf((char *)ts + sizeof(struct dm_target_spec), 200, "%s %llu", major_minor, start512);
@@ -678,9 +680,9 @@ static int cmd_dm_create_defaultkey(const char *name, const char *target_params,
     io->data_start = sizeof(struct dm_ioctl);
     io->data_size = buf_sz;
     io->target_count = 1;
-    io->flags = readonly ? DM_RDONLY_FLAG : 0;
+    io->flags = readonly ? DM_READONLY_FLAG : 0;
     struct dm_target_spec *ts = (struct dm_target_spec *)(buf + io->data_start);
-    ts->start = 0; ts->length = len512;
+    ts->sector_start = 0; ts->length = len512;
     strcpy(ts->target_type, "default-key");
     strcpy((char *)ts + sizeof(struct dm_target_spec), target_params);
     ts->next = (sizeof(struct dm_target_spec) + strlen(target_params) + 1 + 7) & ~7ULL;
