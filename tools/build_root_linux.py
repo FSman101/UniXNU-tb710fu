@@ -20,10 +20,7 @@ PROFILE = "macos-27.3-26C5035r"
 MIB = 1 << 20
 
 sys.path.insert(0, str(SRC / "scripts"))
-from unixnu.cli import parser as cli_parser          # noqa: E402
-from unixnu.config import Context                     # noqa: E402
-from unixnu.ipsw import Ipsw, decrypt_aea            # noqa: E402
-from unixnu import udif                              # noqa: E402
+# unixnu modules imported inside main() AFTER patch_decrypt_aea() writes ipsw.py
 
 
 def sha256_file(path):
@@ -89,6 +86,10 @@ def cleanup_window_cache(source, dmg):
 
 def main():
     patch_decrypt_aea()
+    from unixnu.cli import parser as cli_parser
+    from unixnu.config import Context
+    from unixnu.ipsw import Ipsw
+    from unixnu import udif
     env = dict(os.environ, UNIXNU_UNIQUE_CHIP_ID="0xc84050bc")
     subprocess.run([sys.executable, str(SRC / "unixnu"), "defconfig", "tb710fu_macos_defconfig",
                     "-D", str(DEV), "--os", PROFILE], cwd=SRC, env=env, check=True)
@@ -158,6 +159,8 @@ def main():
         target.flush()
         os.fsync(target.fileno())
 
+    assert total > 15 * (1024 ** 3), f"unexpected tiny root image {total} bytes"
+    assert image.stat().st_size == total
     # Verify whole-file sha256 on disk and cross-check against streaming hash.
     img_sha = sha256_file(image)
     h2 = hashlib.sha256()
