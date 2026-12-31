@@ -49,7 +49,7 @@ jobs:
           git clone -q https://github.com/lzfse/lzfse /tmp/lzfse-build/src
           git -C /tmp/lzfse-build/src checkout -q e634ca58b4821d9f3d560cdc6df5dec02ffc93fd
           make -C /tmp/lzfse-build/src -j4 CC=gcc
-          sudo cp /tmp/lzfse-build/src/lzfse /usr/local/bin/lzfse
+          sudo cp /tmp/lzfse-build/src/build/bin/lzfse /usr/local/bin/lzfse
           sudo chmod 0755 /usr/local/bin/lzfse
           lzfse -h 2>&1 | head -n 3 || true
           IPURL=$(python3 -c "
