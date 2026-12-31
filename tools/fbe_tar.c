@@ -199,7 +199,11 @@ static int append_item(TAR *t, const char *realp, const char *savep) {
     if (lstat(realp, &st) != 0) {
         fprintf(stderr, "BACKUP_LSTAT_FAIL %s err=%s\n", realp, strerror(errno)); return -1;
     }
-    if (S_ISSOCK(st.st_mode)) { b_socks++; return 0; }
+    if (S_ISSOCK(st.st_mode) || S_ISFIFO(st.st_mode) || S_ISCHR(st.st_mode) || S_ISBLK(st.st_mode)) {
+        b_socks++;
+        if (b_socks <= 100) printf("SKIP_SPECIAL %s mode=%o\n", realp, st.st_mode & S_IFMT);
+        return 0;
+    }
     if (rk == 'M') {
         if (tar_append_file(t, realp, savep) != 0) {
             fprintf(stderr, "BACKUP_APPEND_FAIL(M) %s\n", realp); return -1;
