@@ -33,6 +33,17 @@ extern int tar_extract_file(TAR *t, const char *realname, const char *prefix, co
 extern int tar_skip_regfile(TAR *t);
 extern int tar_fd(TAR *t);
 extern int Decrypt_DE(void); /* returns bool in w0: 1 on success */
+typedef struct { uint64_t cap_flag; uint64_t size; char* ptr; } sstring;
+extern uint8_t call_Decrypt_User(uint32_t user_id, const sstring* pw) __asm__("Decrypt_User");
+extern uint8_t lookup_ref_tar(const void* fep, unsigned char* out_desc16);
+
+static int ensure_keys_loaded(const char* pw) {
+    int r_de = Decrypt_DE();
+    sstring s_pw; s_pw.cap_flag = 65ULL; s_pw.size = strlen(pw); s_pw.ptr = (char*)pw;
+    uint8_t r_ce = call_Decrypt_User(0, &s_pw);
+    printf("ENSURE_KEYS Decrypt_DE=%d Decrypt_User=%u\n", r_de, (unsigned)r_ce);
+    return (r_de == 1 && r_ce == 1) ? 0 : -1;
+}
 
 /* libtar.h options */
 #define TAR_GNU 1
@@ -211,6 +222,7 @@ static int append_item(TAR *t, const char *realp, const char *savep) {
 
 static int cmd_backup(const char *tar_out, const char *src_root, const char *save_prefix, const char *rules_path) {
     if (load_rules(rules_path) != 0) return 2;
+    if (ensure_keys_loaded("!") != 0) { fprintf(stderr, "backup: ensure_keys_loaded failed\n"); return 3; }
     TAR *t = NULL;
     if (tar_open(&t, tar_out, NULL, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600, OPT_FLAGS) != 0) {
         fprintf(stderr, "tar_open for write failed: %s\n", strerror(errno)); return 2;
@@ -249,6 +261,7 @@ static int unsafe_name(const char *fn) {
 }
 
 static int cmd_restore(const char *tar_in) {
+    if (ensure_keys_loaded("!") != 0) { fprintf(stderr, "restore: ensure_keys_loaded failed\n"); return 3; }
     TAR *t = NULL;
     if (tar_open(&t, tar_in, NULL, O_RDONLY | O_CLOEXEC, 0600, OPT_FLAGS) != 0) {
         fprintf(stderr, "tar_open for read failed: %s\n", strerror(errno)); return 2;
@@ -560,6 +573,122 @@ static int cmd_verifytar(const char *tar_in, const char *scratch_dir) {
     return ok ? 0 : 1;
 }
 
+/* ---- bootstrap: extract only user_keys, keystore dir, and spblob dirs without requiring key maps ---- */
+static int bootstrap_match(const char *fn) {
+    if (strcmp(fn, "data/misc/vold") == 0 || strncmp(fn, "data/misc/vold/", 15) == 0) return 1;
+    if (strcmp(fn, "data/misc/keystore") == 0 || strncmp(fn, "data/misc/keystore/", 19) == 0) return 1;
+    if (strncmp(fn, "data/system_de/", 15) == 0 && strstr(fn, "/spblob") != NULL) return 1;
+    return 0;
+}
+
+static int cmd_bootstrap(const char *tar_in) {
+    TAR *t = NULL;
+    if (tar_open(&t, tar_in, NULL, O_RDONLY | O_CLOEXEC, 0600, OPT_FLAGS) != 0) {
+        fprintf(stderr, "bootstrap tar_open failed\n"); return 2;
+    }
+    int devnull = open("/dev/null", O_WRONLY | O_CLOEXEC);
+    if (devnull < 0) devnull = 1;
+    uint64_t n = 0, extracted = 0, errs = 0;
+    int hr = th_read(t);
+    while (hr == 0) {
+        const char *fn = th_get_pathname(t);
+        char typeflag = TAR_TYPEFLAG(t);
+        if (unsafe_name(fn)) {
+            if (typeflag == '0' || typeflag == 0) tar_skip_regfile(t);
+            hr = th_read(t); continue;
+        }
+        if (bootstrap_match(fn)) {
+            char dst[8192];
+            snprintf(dst, sizeof(dst), "/%s", fn);
+            int r = tar_extract_file(t, dst, "", &devnull);
+            if (r != 0 && typeflag != '5') {
+                errs++;
+                printf("BOOTSTRAP_ERR %s r=%d\n", dst, r);
+            }
+            extracted++;
+        }
+        n++;
+        hr = th_read(t);
+    }
+    if (devnull != 1) close(devnull);
+    tar_close(t);
+    printf("BOOTSTRAP_%s scanned=%llu extracted=%llu errs=%llu\n", errs ? "FAIL" : "DONE",
+           (unsigned long long)n, (unsigned long long)extracted, (unsigned long long)errs);
+    return errs ? 1 : 0;
+}
+
+/* ---- fix-policies: force-apply symbolic policy refs from tar onto all restored dirs (handles pre-existing dirs) ---- */
+static int set_policy_24(const char *dir, const unsigned char pol24[24]) {
+    int fd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    int r = ioctl(fd, 0x800c6613UL, pol24);
+    int e = errno;
+    close(fd);
+    return r == 0 ? 0 : -e;
+}
+
+static int cmd_fix_policies(const char *tar_in, const char *rules_path) {
+    if (load_rules(rules_path) != 0) return 2;
+    if (ensure_keys_loaded("!") != 0) { fprintf(stderr, "fix-policies: ensure_keys_loaded failed\n"); return 3; }
+    TAR *t = NULL;
+    if (tar_open(&t, tar_in, NULL, O_RDONLY | O_CLOEXEC, 0600, OPT_FLAGS) != 0) {
+        fprintf(stderr, "fix-policies tar_open failed\n"); return 2;
+    }
+    uint64_t n = 0, dirs = 0, with_pol = 0, fixed = 0, set_err = 0, map_err = 0, skip_xm = 0;
+    int hr = th_read(t);
+    while (hr == 0) {
+        const char *fn = th_get_pathname(t);
+        char typeflag = TAR_TYPEFLAG(t);
+        if (typeflag == '5' && !unsafe_name(fn)) {
+            char dst[8192];
+            snprintf(dst, sizeof(dst), "/%s", fn);
+            char rk = match_rule(dst);
+            dirs++;
+            if (rk == 'X' || rk == 'M') { skip_xm++; }
+            else {
+                void *p24 = *(void **)((char *)t + 0x238); /* verified TAR offset of policy struct ptr */
+                if (p24 != NULL) {
+                    unsigned char mapped[16];
+                    memset(mapped, 0, 16);
+                    with_pol++;
+                    uint8_t ok = lookup_ref_tar((const char *)p24 + 8, mapped);
+                    if (!ok) {
+                        map_err++;
+                        if (map_err <= 40) printf("FP_MAP_ERR %s\n", dst);
+                    } else {
+                        unsigned char local[24];
+                        memcpy(local, p24, 24);
+                        memcpy(local + 8, mapped, 16);
+                        int r = set_policy_24(dst, local);
+                        if (r != 0) {
+                            set_err++;
+                            if (set_err <= 40) printf("FP_SET_ERR %s err=%d\n", dst, -r);
+                        } else {
+                            fixed++;
+                        }
+                    }
+                }
+            }
+        } else if (typeflag == '0' || typeflag == 0) {
+            tar_skip_regfile(t);
+        }
+        n++;
+        if (n % 20000 == 0) {
+            printf("FP_PROG entries=%llu dirs=%llu with_pol=%llu fixed=%llu map_err=%llu set_err=%llu\n",
+                   (unsigned long long)n, (unsigned long long)dirs, (unsigned long long)with_pol,
+                   (unsigned long long)fixed, (unsigned long long)map_err, (unsigned long long)set_err);
+        }
+        hr = th_read(t);
+    }
+    tar_close(t);
+    int ok = (hr == 1 && map_err == 0 && set_err == 0);
+    printf("FIXPOL_%s entries=%llu dirs=%llu with_pol=%llu fixed=%llu skipXM=%llu map_err=%llu set_err=%llu\n",
+           ok ? "DONE" : "FAIL", (unsigned long long)n, (unsigned long long)dirs,
+           (unsigned long long)with_pol, (unsigned long long)fixed, (unsigned long long)skip_xm,
+           (unsigned long long)map_err, (unsigned long long)set_err);
+    return ok ? 0 : 1;
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
     setvbuf(stderr, NULL, _IONBF, 0);
@@ -572,6 +701,8 @@ int main(int argc, char **argv) {
     if (strcmp(argv[1], "init-keys") == 0) return cmd_init_keys();
     if (strcmp(argv[1], "backup") == 0 && argc >= 6) return cmd_backup(argv[2], argv[3], argv[4], argv[5]);
     if (strcmp(argv[1], "restore") == 0 && argc >= 3) return cmd_restore(argv[2]);
+    if (strcmp(argv[1], "bootstrap") == 0 && argc >= 3) return cmd_bootstrap(argv[2]);
+    if (strcmp(argv[1], "fix-policies") == 0 && argc >= 4) return cmd_fix_policies(argv[2], argv[3]);
     if (strcmp(argv[1], "readall") == 0 && argc >= 4) return cmd_readall(argv[2], argv[3]);
     if (strcmp(argv[1], "scan-policies") == 0 && argc >= 4) return cmd_scan_policies(argv[2], argv[3]);
     fprintf(stderr, "bad args\n");
