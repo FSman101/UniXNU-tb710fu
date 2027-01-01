@@ -87,16 +87,60 @@ static void ensure_top_de_ce_parents(void) {
     }
 }
 
+extern unsigned char s_de_policies[24];
+extern unsigned char s_ce_policies[24];
+extern char de_key_raw_ref[24];
+
+static uint64_t map24_size(const unsigned char* m) {
+    uint64_t sz = 0; memcpy(&sz, m + 16, 8); return sz;
+}
+static size_t libtar_str_len(const char* s) {
+    unsigned char b0 = (unsigned char)s[0];
+    if (b0 & 1) { size_t n = 0; memcpy(&n, s + 8, 8); return n; }
+    return b0 >> 1;
+}
+
+static void unmount_nested_data(void) {
+    /* Decrypt_User/fscrypt_prepare_user_storage may bind-mount /data/user/0 etc. Unmount all nested mounts. */
+    for (int pass = 0; pass < 6; pass++) {
+        FILE *f = fopen("/proc/self/mountinfo", "r");
+        if (!f) return;
+        char line[4096], mnt[1024]; int found = 0;
+        while (fgets(line, sizeof(line), f)) {
+            /* field 5 (index 4) is mount point; paths in mountinfo escape spaces as \040 (not expected under /data) */
+            int idx = 0, cur = 0; char *save = NULL;
+            char *tok = strtok_r(line, " \n", &save); mnt[0] = 0;
+            while (tok) {
+                if (cur == 4) { snprintf(mnt, sizeof(mnt), "%s", tok); break; }
+                cur++; tok = strtok_r(NULL, " \n", &save);
+            }
+            (void)idx;
+            if (strncmp(mnt, "/data/", 6) == 0) {
+                if (umount2(mnt, MNT_DETACH) != 0) printf("UMOUNT_WARN %s errno=%d\n", mnt, errno);
+                else found = 1;
+            }
+        }
+        fclose(f);
+        if (!found) break;
+    }
+}
+
 static int ensure_keys_loaded(const char* pw, int ro_after) {
+    unmount_nested_data();
     remount_data(0);
     ensure_top_de_ce_parents();
     int r_de = Decrypt_DE();
     refresh_keystore_db();
     sstring s_pw; s_pw.cap_flag = 65ULL; s_pw.size = strlen(pw); s_pw.ptr = (char*)pw;
     uint8_t r_ce = call_Decrypt_User(0, &s_pw);
-    printf("ENSURE_KEYS Decrypt_DE=%d Decrypt_User=%u\n", r_de, (unsigned)r_ce);
-    if (ro_after) remount_data(1);
-    return (r_de == 1 && r_ce == 1) ? 0 : -1;
+    uint64_t sz_de = map24_size(s_de_policies), sz_ce = map24_size(s_ce_policies);
+    size_t ref_len = libtar_str_len(de_key_raw_ref);
+    printf("ENSURE_KEYS Decrypt_DE=%d Decrypt_User=%u de_map=%llu ce_map=%llu ref_len=%zu\n",
+           r_de, (unsigned)r_ce, (unsigned long long)sz_de, (unsigned long long)sz_ce, ref_len);
+    /* Decrypt_DE may return 0 only because fscrypt_prepare_user_storage refuses to set a policy
+     * on bootstrap-populated non-empty dirs; RC_STEP3 wipes all bootstrap files anyway. */
+    if (ro_after) { unmount_nested_data(); remount_data(1); }
+    return (sz_de >= 1 && sz_ce >= 1 && ref_len == 32 && r_ce == 1) ? 0 : -1;
 }
 
 /* libtar.h options */
@@ -349,6 +393,8 @@ static int rm_rf_rec(const char *path) {
  *  5. Extract full tar -> every directory gets its policy at mkdir, every file is created encrypted.
  */
 static int cmd_restore_clean(const char *tar_in) {
+    unmount_nested_data();
+    remount_data(0);
     struct name_list pre;
     if (list_dir("/data", &pre) != 0) { printf("RC_FAIL cannot list /data\n"); return 4; }
     size_t pn = pre.n; free_names(&pre);
@@ -358,6 +404,8 @@ static int cmd_restore_clean(const char *tar_in) {
     if (cmd_bootstrap(tar_in) != 0) { printf("RC_FAIL bootstrap failed\n"); return 5; }
     printf("RC_STEP2 unlocking original DE/CE keys in-process...\n");
     if (ensure_keys_loaded("!", 0) != 0) { printf("RC_FAIL ensure_keys_loaded failed\n"); return 6; }
+    unmount_nested_data();
+    remount_data(0);
     printf("RC_STEP3 removing temporary bootstrap dirs from /data...\n");
     struct name_list dl;
     if (list_dir("/data", &dl) != 0) { printf("RC_FAIL list after bootstrap\n"); return 7; }
