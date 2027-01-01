@@ -679,6 +679,14 @@ static int cmd_verifytar(const char *tar_in, const char *scratch_dir) {
 }
 
 /* ---- bootstrap: extract only user_keys, keystore dir, and spblob dirs without requiring key maps ---- */
+static void ensure_parent_dirs(const char *dst) {
+    char tmp[8192];
+    snprintf(tmp, sizeof(tmp), "%s", dst);
+    for (char *p = tmp + 1; *p; p++) {
+        if (*p == '/') { *p = 0; mkdir(tmp, 0700); *p = '/'; }
+    }
+}
+
 static int bootstrap_match(const char *fn) {
     if (strcmp(fn, "data/misc") == 0 || strcmp(fn, "data/system_de") == 0 || strcmp(fn, "data/system_de/0") == 0) return 1;
     if (strcmp(fn, "data/misc/vold") == 0 || strncmp(fn, "data/misc/vold/", 15) == 0) return 1;
@@ -709,6 +717,7 @@ static int cmd_bootstrap(const char *tar_in) {
             int fdout = -1;
             if (match) {
                 char dst[8192]; snprintf(dst, sizeof(dst), "/%s", fn);
+                ensure_parent_dirs(dst);
                 fdout = open(dst, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
                 if (fdout < 0) { errs++; printf("BOOTSTRAP_OPEN_ERR %s errno=%d\n", dst, errno); }
             }
@@ -739,6 +748,7 @@ static int cmd_bootstrap(const char *tar_in) {
                 char dst[8192]; snprintf(dst, sizeof(dst), "/%s", fn);
                 /* strip trailing slash if any for clean mkdir path */
                 size_t L = strlen(dst); while (L > 1 && dst[L-1] == '/') dst[--L] = 0;
+                ensure_parent_dirs(dst);
                 if (mkdir(dst, 0700) != 0 && errno != EEXIST) { errs++; printf("BOOTSTRAP_MKDIR_ERR %s errno=%d\n", dst, errno); }
                 extracted++;
             }
