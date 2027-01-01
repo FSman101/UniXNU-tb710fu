@@ -140,7 +140,7 @@ static int ensure_keys_loaded(const char* pw, int ro_after) {
     /* Decrypt_DE may return 0 only because fscrypt_prepare_user_storage refuses to set a policy
      * on bootstrap-populated non-empty dirs; RC_STEP3 wipes all bootstrap files anyway. */
     if (ro_after) { unmount_nested_data(); remount_data(1); }
-    return (sz_de >= 1 && sz_ce >= 1 && ref_len == 32 && r_ce == 1) ? 0 : -1;
+    return (sz_de >= 1 && sz_ce >= 1 && ref_len == 16 && r_ce == 1) ? 0 : -1;
 }
 
 /* libtar.h options */
