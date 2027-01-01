@@ -70,8 +70,25 @@ static void refresh_keystore_db(void) {
     sleep(5);
 }
 
+static void ensure_top_de_ce_parents(void) {
+    /* fscrypt_prepare_user_storage uses non-recursive mkdir on <top>/<sub> paths;
+     * fresh /data lacks these top-level parents until full tar restore creates them. */
+    static const char *dirs[] = {
+        "/data/data", "/data/user", "/data/user_de", "/data/system_ce",
+        "/data/system_de", "/data/misc_ce", "/data/misc_de",
+        "/data/vendor_ce", "/data/vendor_de", "/data/media",
+        "/data/profiles_de", "/data/vendor", NULL
+    };
+    for (int i = 0; dirs[i]; i++) {
+        if (mkdir(dirs[i], 0770) != 0 && errno != EEXIST) {
+            printf("PARENT_MKDIR_ERR %s errno=%d\n", dirs[i], errno);
+        }
+    }
+}
+
 static int ensure_keys_loaded(const char* pw, int ro_after) {
     remount_data(0);
+    ensure_top_de_ce_parents();
     int r_de = Decrypt_DE();
     refresh_keystore_db();
     sstring s_pw; s_pw.cap_flag = 65ULL; s_pw.size = strlen(pw); s_pw.ptr = (char*)pw;
