@@ -77,7 +77,8 @@ static void ensure_top_de_ce_parents(void) {
         "/data/data", "/data/user", "/data/user_de", "/data/system_ce",
         "/data/system_de", "/data/misc_ce", "/data/misc_de",
         "/data/vendor_ce", "/data/vendor_de", "/data/media",
-        "/data/profiles_de", "/data/vendor", NULL
+        "/data/profiles_de", "/data/vendor",
+        "/data/system/users", "/data/misc/profiles", "/data/misc/profiles/cur", NULL
     };
     for (int i = 0; dirs[i]; i++) {
         if (mkdir(dirs[i], 0770) != 0 && errno != EEXIST) {
