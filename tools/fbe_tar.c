@@ -688,10 +688,23 @@ static void ensure_parent_dirs(const char *dst) {
 }
 
 static int bootstrap_match(const char *fn) {
-    if (strcmp(fn, "data/misc") == 0 || strcmp(fn, "data/system_de") == 0 || strcmp(fn, "data/system_de/0") == 0) return 1;
-    if (strcmp(fn, "data/misc/vold") == 0 || strncmp(fn, "data/misc/vold/", 15) == 0) return 1;
-    if (strcmp(fn, "data/misc/keystore") == 0 || strncmp(fn, "data/misc/keystore/", 18) == 0) return 1;
+    if (!fn) return 0;
+    size_t L = strlen(fn);
+    size_t n = (L > 0 && fn[L-1] == '/') ? L - 1 : L; /* trim trailing slash for dir entries */
+    if (n == 9  && strncmp(fn, "data/misc", 9) == 0) return 1;
+    if (n == 14 && strncmp(fn, "data/system_de", 14) == 0) return 1;
+    if (n == 16 && strncmp(fn, "data/system_de/0", 16) == 0) return 1;
+    if (n == 14 && strncmp(fn, "data/misc/vold", 14) == 0) return 1;
+    if (strncmp(fn, "data/misc/vold/", 15) == 0) return 1;
+    if (n == 18 && strncmp(fn, "data/misc/keystore", 18) == 0) return 1;
+    if (strncmp(fn, "data/misc/keystore/", 18) == 0) return 1;
     if (strncmp(fn, "data/system_de/", 15) == 0 && strstr(fn, "/spblob") != NULL) return 1;
+    /* Device DE key + unencrypted key refs (de_key_raw_ref / 2DK policy mapping) */
+    if (n == 16 && strncmp(fn, "data/unencrypted", 16) == 0) return 1;
+    if (strncmp(fn, "data/unencrypted/", 17) == 0) return 1;
+    /* KeystoreInfo reads /data/system/locksettings.db for synthetic password handle */
+    if (n == 11 && strncmp(fn, "data/system", 11) == 0) return 1;
+    if (strncmp(fn, "data/system/locksettings", 24) == 0) return 1;
     return 0;
 }
 
